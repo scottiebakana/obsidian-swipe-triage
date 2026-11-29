@@ -124,6 +124,16 @@ export class SwipeTriageView extends ItemView {
 		this.cleanupPointerHandlers();
 		this.cleanupMarkdownChild();
 		await this.writeQueue;
+		await this.commitPendingTrash();
+	}
+
+	private async commitPendingTrash(): Promise<void> {
+		try {
+			await this.plugin.vaultService.commitPendingTrash(this.undoStack);
+		} catch (err) {
+			console.error("Swipe Triage: failed to trash notes", err);
+			new Notice("Could not move some notes to trash. Check console for details.");
+		}
 	}
 
 	private registerVaultWatchers(): void {
@@ -258,6 +268,8 @@ export class SwipeTriageView extends ItemView {
 	async selectDeckById(deckId: string): Promise<void> {
 		this.plugin.settings.activeDeckId = deckId;
 		await this.plugin.saveSettings();
+		await this.writeQueue;
+		await this.commitPendingTrash();
 		this.undoStack = [];
 		this.sessionStats = { left: 0, down: 0, right: 0, up: 0 };
 		await this.reloadDeck();
@@ -407,7 +419,7 @@ export class SwipeTriageView extends ItemView {
 			changedFileStatus: false,
 			hadPreviousFileStatus: false,
 			previousFileStatus: null,
-			trashed: dirConfig.action === "trash" && deck.mode === "notes",
+			trashed: false,
 		};
 		this.undoStack.push(pendingUndo);
 

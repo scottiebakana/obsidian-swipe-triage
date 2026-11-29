@@ -313,3 +313,37 @@ test("notes-mode sink target without .md gets the extension, and a blank verdict
 	assert.doesNotMatch(fake.readRaw("Lists/starred.md") ?? "", /article/);
 	assert.equal((await service.scanDeck(deck)).pendingCards.length, 1);
 });
+
+test("trash swipe is deferred: Undo restores the note, commit trashes it", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("inbox", "Triage-Inbox");
+	deck.directions.left = {
+		label: "Trash",
+		verdict: "trash",
+		color: "red",
+		action: "trash",
+	};
+
+	fake.seedFile("Triage-Inbox/a.md", "---\ntitle: A\n---\n\nBody A.\n");
+	fake.seedFile("Triage-Inbox/b.md", "---\ntitle: B\n---\n\nBody B.\n");
+
+	const [first, second] = (await service.scanDeck(deck)).pendingCards;
+	const undone = await service.applySwipe(deck, first, "left");
+	const kept = await service.applySwipe(deck, second, "left");
+
+	// Nothing trashed yet, and both notes are out of the deck
+	assert.equal(fake.trashedPaths.length, 0);
+	assert.equal(undone.pendingTrash, true);
+	assert.equal((await service.scanDeck(deck)).pendingCards.length, 0);
+
+	assert.equal(await service.undoSwipe(undone), true);
+	assert.equal((await service.scanDeck(deck)).pendingCards.length, 1);
+
+	assert.equal(await service.commitPendingTrash([kept]), 1);
+	assert.deepEqual(fake.trashedPaths, [second.filePath]);
+	assert.equal(kept.trashed, true);
+	assert.equal(kept.pendingTrash, false);
+	// Committing twice is a no-op
+	assert.equal(await service.commitPendingTrash([kept]), 0);
+});

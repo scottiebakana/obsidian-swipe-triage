@@ -27,6 +27,7 @@ import {
 	type SwipeTriageSettings,
 	type SwipeUndoEntry,
 	type TriageCard,
+	type UndoEntry,
 } from "./types";
 
 export interface DeckScanResult {
@@ -383,28 +384,6 @@ export class SwipeTriageVaultService {
 		const dirConfig = deck.directions[direction];
 		const verdictField = deck.verdictField.trim() || "verdict";
 
-		if (dirConfig.action === "trash") {
-			await this.app.fileManager.trashFile(file);
-			return {
-				kind: "swipe",
-				deck,
-				direction,
-				directionConfig: dirConfig,
-				card,
-				previousVerdict: card.verdict,
-				hadPreviousVerdictProp: false,
-				movedToPath: null,
-				appendedSinkNotePath: null,
-				appendedSinkHeading: null,
-				appendedSinkLine: null,
-				createdSinkSection: false,
-				changedFileStatus: false,
-				hadPreviousFileStatus: false,
-				previousFileStatus: null,
-				trashed: true,
-			};
-		}
-
 		const verdictValue = noteVerdictValue(dirConfig);
 		let wroteVerdict = false;
 		let hadPreviousVerdictProp = false;
@@ -475,6 +454,8 @@ export class SwipeTriageVaultService {
 				hadPreviousFileStatus: false,
 				previousFileStatus: null,
 				trashed: false,
+				// Trash is deferred to commitPendingTrash so Undo can still restore the note
+				pendingTrash: dirConfig.action === "trash",
 			};
 		} catch (err) {
 			// Roll back sink append and frontmatter verdict so rescanning never loses the card
@@ -512,6 +493,26 @@ export class SwipeTriageVaultService {
 			}
 			throw err;
 		}
+	}
+
+	/**
+	 * Trashes notes whose trash swipes are still pending. Until this runs, a trash
+	 * swipe only writes the verdict, so the note leaves the deck but Undo can bring it back.
+	 * ponytail: if Obsidian quits before this runs, the note stays with its trash
+	 * verdict (out of the deck, never lost); add a startup sweep if that matters.
+	 */
+	async commitPendingTrash(entries: readonly UndoEntry[]): Promise<number> {
+		let count = 0;
+		for (const entry of entries) {
+			if (entry.kind !== "swipe" || !entry.pendingTrash) continue;
+			entry.pendingTrash = false;
+			const file = this.app.vault.getAbstractFileByPath(entry.card.filePath);
+			if (!(file instanceof TFile)) continue;
+			await this.app.fileManager.trashFile(file);
+			entry.trashed = true;
+			count++;
+		}
+		return count;
 	}
 
 	/**

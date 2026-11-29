@@ -134,6 +134,8 @@ export interface SwipeUndoEntry {
 	hadPreviousFileStatus: boolean;
 	previousFileStatus: string | null;
 	trashed: boolean;
+	/** Trash swipe whose verdict is written but whose file is not trashed yet. */
+	pendingTrash?: boolean;
 }
 
 export interface SkipUndoEntry {
