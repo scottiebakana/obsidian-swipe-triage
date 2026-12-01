@@ -47,7 +47,7 @@ On the next run, your AI script reads recent `**Verdict:**` lines (`more-like-th
 - **Two drop-in modes:**
   - **Multi-card digest (`cards` mode):** Parse multiple `## ` (or `### `) cards inside daily or batch digest notes. Updates verdicts in place, flips note frontmatter `status` to `reviewed` when the last pending card is cleared, and optionally appends liked cards to a sink note.
   - **One note per card (`notes` mode):** Dump fleeting notes, web clippings, bookmarks, or inbox drafts into a folder. Swipe to move notes into reversible subfolders (`./Keep`, `./Archive`, `./Someday`, `./Dismissed`), set frontmatter verdicts, append `- [ ] [[Note]]` links to a saved note, or optionally trash.
-- **Safe defaults & full Undo:** All 3 starter presets use **reversible** actions (moves, verdict updates, and sink-note appends) so an accidental swipe can always be undone with `Cmd/Ctrl+Z`. Permanent `trash` is available as an explicit opt-in action.
+- **Safe defaults & full Undo:** All 3 starter presets use **reversible** actions (moves, verdict updates, and sink-note appends) so an accidental swipe can always be undone with `Cmd/Ctrl+Z`. `trash` is available as an explicit opt-in action, and Undo works on it too until you switch decks or close the view.
 - **1-click folder scaffolder:** Run **Swipe Triage: Create triage folder** to scaffold a ready-to-swipe folder (`Inbox triage`, `AI digest feed`, or `Reading queue`) with `_deck.md`, subfolders or `saved.md`, and starter sample cards—without ever silently overwriting an existing `_deck.md`.
 - **Built-in AI prompt & schema copy:** Choose **Copy AI prompt** from the deck's ⋯ menu (or run **Swipe Triage: Copy AI prompt for active deck**) to copy a tailored prompt telling any AI agent the exact format to write and how to read your past verdicts back.
 - **Live auto-refresh + mobile native (`isDesktopOnly: false`):** Automatically picks up newly dropped files from agents or sync, supports smooth 4-direction touch & mouse drag physics, keyboard shortcuts, and Obsidian light/dark themes.
@@ -66,7 +66,7 @@ On the next run, your AI script reads recent `**Verdict:**` lines (`more-like-th
 | **Undo** (reverts verdicts, moves & saved lines*) | Tap Undo | `Cmd/Ctrl + Z` |
 | **Open source note** | Tap note icon | `O` |
 
-*\*If you explicitly configure a direction with `action: trash`, trashed files are moved via Obsidian's trash preference and must be restored from trash manually.*
+*\*A `trash` swipe only marks the note at first. The file goes to Obsidian's trash when you switch decks or close the Swipe Triage view, so Undo works until then. After that, restore it from your trash folder.*
 
 ---
 
@@ -130,7 +130,7 @@ directions:
 - `verdict` — update the card's `**Verdict:**` line (`cards` mode) or frontmatter property (`notes` mode) in place.
 - `append-note` — update the verdict **and** append a `- [ ]` checklist item to `target_note` under `target_heading` (created automatically if missing).
 - `move` (`notes` mode) — update optional frontmatter verdict and move the note to `target_folder` (fully reversible with Undo).
-- `trash` (`notes` mode, explicit opt-in) — move the note to trash using Obsidian's configured deleted-files preference (restored manually from trash).
+- `trash` (`notes` mode, explicit opt-in) — set the verdict now, then move the note to trash (using Obsidian's deleted-files preference) when you switch decks or close the view. Undo works until then.
 
 ---
 

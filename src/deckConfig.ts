@@ -303,7 +303,7 @@ function describeAction(cfg: DirectionConfig): string {
 		return `records verdict & appends to \`${cfg.targetNote}\``;
 	}
 	if (cfg.action === "trash") {
-		return "moves note to trash";
+		return "moves note to trash when you close the view; undoable until then";
 	}
 	return "updates verdict in place";
 }
