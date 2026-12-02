@@ -65,26 +65,45 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 		this.rerender();
 	}
 
+	private async writeDeckFile(deck: DeckConfig): Promise<void> {
+		try {
+			const file = await this.plugin.vaultService.writeDeckFile(deck, false);
+			const saved = this.plugin.settings.decks.find((item) => item.id === deck.id);
+			if (saved) {
+				saved.source = "deck-file";
+				saved.deckFilePath = file.path;
+			}
+			new Notice(`Wrote ${file.path}. Edit it to change this deck.`);
+			await this.saveAndRefresh();
+		} catch (err) {
+			console.error("Swipe Triage: failed to write _deck.md", err);
+			new Notice("Could not write _deck.md.");
+		}
+	}
+
 	private buildRows(): [Row[], Row[]] {
 		const general: Row[] = [
 			{
 				name: "Auto-discover _deck.md folders",
 				desc: "Include any folder containing a _deck.md note with swipe-triage: true in its properties.",
-				render: (s) =>
-					s.addToggle((t) =>
+				render: (s) => {
+					s.addToggle((t) => {
 						t
 							.setValue(this.plugin.settings.autoDiscoverDeckFiles)
-							.onChange(async (value) => {
+							.onChange((value) => {
 								this.plugin.settings.autoDiscoverDeckFiles = value;
-								await this.saveAndRefresh();
-							})
-					),
+								void this.saveAndRefresh().catch(() => {
+									new Notice("Could not save Swipe Triage settings.");
+								});
+							});
+					});
+				},
 			},
 			{
 				name: "Create triage folder",
 				desc: "Scaffold a folder with _deck.md, destination folders or saved note, and starter sample items.",
-				render: (s) =>
-					s.addButton((btn) =>
+				render: (s) => {
+					s.addButton((btn) => {
 						btn
 							.setButtonText("Create folder...")
 							.setCta()
@@ -99,8 +118,9 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 										});
 									}
 								).open();
-							})
-					),
+							});
+					});
+				},
 			},
 		];
 
@@ -163,20 +183,8 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 						btn
 							.setButtonText("Write _deck.md")
 							.setCta()
-							.onClick(async () => {
-								try {
-									const file = await this.plugin.vaultService.writeDeckFile(deck, false);
-									const saved = this.plugin.settings.decks.find((item) => item.id === deck.id);
-									if (saved) {
-										saved.source = "deck-file";
-										saved.deckFilePath = file.path;
-									}
-									new Notice(`Wrote ${file.path}. Edit it to change this deck.`);
-									await this.saveAndRefresh();
-								} catch (err) {
-									console.error("Swipe Triage: failed to write _deck.md", err);
-									new Notice("Could not write _deck.md.");
-								}
+							.onClick(() => {
+								void this.writeDeckFile(deck);
 							})
 					);
 				}
@@ -184,13 +192,15 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 				if (isExplicit && (deck.source !== "deck-file" || !this.plugin.settings.autoDiscoverDeckFiles)) {
 					s.addButton((btn) => {
 						btn.setButtonText("Remove").buttonEl.addClass("mod-warning");
-						btn.onClick(async () => {
+						btn.onClick(() => {
 							const settings = this.plugin.settings;
 							settings.decks = settings.decks.filter((item) => item.id !== deck.id);
 							if (settings.activeDeckId === deck.id) {
 								settings.activeDeckId = this.plugin.vaultService.getAllDecks(settings)[0]?.id ?? "";
 							}
-							await this.saveAndRefresh();
+							void this.saveAndRefresh().catch(() => {
+								new Notice("Could not save Swipe Triage settings.");
+							});
 						});
 					});
 				}

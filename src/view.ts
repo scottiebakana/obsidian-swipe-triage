@@ -1123,11 +1123,11 @@ export class SwipeTriageView extends ItemView {
 			this.backSlot = null;
 		}
 		if (!this.nextSlot && this.queue[1]) {
-			this.nextSlot = this.mountCard(this.queue[1], deck, "next");
+			this.nextSlot = this.mountCard(this.stackEl, this.queue[1], deck, "next");
 			this.stackEl.insertBefore(this.nextSlot.el, this.activeSlot.el);
 		}
 		if (!this.backSlot && this.queue[2]) {
-			this.backSlot = this.mountCard(this.queue[2], deck, "back");
+			this.backSlot = this.mountCard(this.stackEl, this.queue[2], deck, "back");
 			this.stackEl.insertBefore(this.backSlot.el, this.nextSlot?.el ?? this.activeSlot.el);
 		}
 	}
@@ -1387,17 +1387,14 @@ export class SwipeTriageView extends ItemView {
 
 		// Mount bottom-to-top: back (index 2), next (index 1), active (index 0)
 		if (this.queue.length > 2) {
-			this.backSlot = this.mountCard(this.queue[2], this.activeDeck, "back");
-			stack.appendChild(this.backSlot.el);
+			this.backSlot = this.mountCard(stack, this.queue[2], this.activeDeck, "back");
 		}
 
 		if (this.queue.length > 1) {
-			this.nextSlot = this.mountCard(this.queue[1], this.activeDeck, "next");
-			stack.appendChild(this.nextSlot.el);
+			this.nextSlot = this.mountCard(stack, this.queue[1], this.activeDeck, "next");
 		}
 
-		this.activeSlot = this.mountCard(this.queue[0], this.activeDeck, "active");
-		stack.appendChild(this.activeSlot.el);
+		this.activeSlot = this.mountCard(stack, this.queue[0], this.activeDeck, "active");
 
 		if (enterFromDirection && !prefersReducedMotion()) {
 			const el = this.activeSlot.el;
@@ -1429,6 +1426,7 @@ export class SwipeTriageView extends ItemView {
 	}
 
 	private mountCard(
+		stack: HTMLElement,
 		card: TriageCard,
 		deck: DeckConfig,
 		role: "active" | "next" | "back"
@@ -1436,8 +1434,7 @@ export class SwipeTriageView extends ItemView {
 		const component = new CardRenderComponent();
 		this.addChild(component);
 
-		const cardEl = this.contentEl.doc.createElement("div");
-		cardEl.className = `st-card st-card--${role}`;
+		const cardEl = stack.createDiv({ cls: `st-card st-card--${role}` });
 		cardEl.tabIndex = -1;
 		if (role !== "active") cardEl.setAttribute("inert", "");
 
@@ -1653,16 +1650,17 @@ export class SwipeTriageView extends ItemView {
 		body.addEventListener("scroll", updateScrollFade, { passive: true });
 		let resizeObserver: ResizeObserver | null = null;
 		// The card's own window, so pop-out panes observe on their own render loop
-		const WinResizeObserver = (body.win as Window & typeof globalThis | undefined)?.ResizeObserver;
+		const WinResizeObserver = body.doc.defaultView?.ResizeObserver;
 		if (WinResizeObserver) {
 			resizeObserver = new WinResizeObserver(updateScrollFade);
 			resizeObserver.observe(body);
 			for (const child of Array.from(body.children)) resizeObserver.observe(child);
 		}
-		const frame = body.win.requestAnimationFrame(updateScrollFade);
+		const cardWindow = body.win;
+		const frame = cardWindow.requestAnimationFrame(updateScrollFade);
 
 		const scrollCleanup = () => {
-			body.win.cancelAnimationFrame(frame);
+			cardWindow.cancelAnimationFrame(frame);
 			body.removeEventListener("scroll", updateScrollFade);
 			resizeObserver?.disconnect();
 		};
