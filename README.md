@@ -152,16 +152,23 @@ Swipe Triage works entirely inside your vault. It makes no network requests, col
 
 ## Installation
 
-### From Community plugins (once the listing is approved)
+### From Community Plugins
+
+[Swipe Triage in the official Obsidian Community Plugins directory](https://community.obsidian.md/plugins/swipe-triage)
+
 1. Open *Settings → Community plugins → Browse* and search for **Swipe Triage**.
 2. Select **Install**, then **Enable**.
 
-### Via BRAT (while the community listing is pending)
+### Other installation methods
+
+#### Via BRAT
+
 1. Install the **BRAT** community plugin in Obsidian.
 2. Run **BRAT: Add a beta plugin for testing** and paste `scottiebakana/obsidian-swipe-triage`.
 3. Enable **Swipe Triage** in *Settings → Community plugins*.
 
-### Manual installation
+#### Manual installation
+
 1. Download `main.js`, `manifest.json`, and `styles.css` from the latest [GitHub Release](https://github.com/scottiebakana/obsidian-swipe-triage/releases).
 2. Copy them into `<your-vault>/.obsidian/plugins/swipe-triage/`.
 3. Reload Obsidian and enable **Swipe Triage** in *Settings → Community plugins*.
