@@ -418,7 +418,10 @@ export class SwipeTriageView extends ItemView {
 			}
 			if (activeDeck?.id !== this.activeDeck?.id) {
 				this.lastPatternWarningKey = "";
-				this.writeQueue = this.commitPendingTrash(this.undoStack);
+				const pendingTrash = this.undoStack;
+				this.writeQueue = this.writeQueue.then(() =>
+					this.commitPendingTrash(pendingTrash)
+				);
 				this.undoStack = [];
 				this.sessionStats = { left: 0, down: 0, right: 0, up: 0 };
 			}
@@ -1605,7 +1608,7 @@ export class SwipeTriageView extends ItemView {
 			this.renderCardMarkdown(mdEl, card.extraMarkdown, card.filePath, component, false);
 		}
 
-		// Delegated wikilink click handler covering both structured fields and extraMarkdown
+		// Delegated wikilink click & hover-preview handlers covering structured fields and extraMarkdown
 		body.addEventListener("click", (evt) => {
 			const link = (evt.target as Element | null)?.closest?.("a.internal-link");
 			const href =
@@ -1619,6 +1622,22 @@ export class SwipeTriageView extends ItemView {
 			).catch((err) => {
 				console.error("Swipe Triage: could not open card link", err);
 				new Notice("Could not open card link.");
+			});
+		});
+
+		body.addEventListener("mouseover", (evt) => {
+			const link = (evt.target as Element | null)?.closest?.("a.internal-link");
+			if (!link) return;
+			const href =
+				link.getAttribute("data-href") ?? link.getAttribute("href");
+			if (!href) return;
+			this.app.workspace.trigger("hover-link", {
+				event: evt,
+				source: VIEW_TYPE_SWIPE_TRIAGE,
+				hoverParent: this,
+				targetEl: link,
+				linktext: href,
+				sourcePath: card.filePath,
 			});
 		});
 

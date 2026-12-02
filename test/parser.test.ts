@@ -467,11 +467,11 @@ test("sortCards supports oldest-first FIFO ordering, _deck.md default_sort: olde
 	);
 
 	const cleaned = stripMarkdownForPreview(
-		"## Heading\n\nUse `sqlite-vec` with **bold** and [[Notes/Ref|Reference]] plus [site](https://example.com)."
+		"## Heading\n\nUse `sqlite-vec` with **bold**, _italic_, and `snake_case_name` or plain snake_case_var plus [[Notes/Ref|Reference]] and [site](https://example.com)."
 	);
 	assert.equal(
 		cleaned,
-		"Heading Use sqlite-vec with bold and Reference plus site."
+		"Heading Use sqlite-vec with bold, italic, and snake_case_name or plain snake_case_var plus Reference and site."
 	);
 });
 

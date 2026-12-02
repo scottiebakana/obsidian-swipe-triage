@@ -23,6 +23,11 @@ export default class SwipeTriagePlugin extends Plugin {
 			(leaf) => new SwipeTriageView(leaf, this)
 		);
 
+		this.registerHoverLinkSource(VIEW_TYPE_SWIPE_TRIAGE, {
+			display: "Swipe Triage",
+			defaultMod: true,
+		});
+
 		this.addRibbonIcon("layers", "Open Swipe Triage", () => {
 			void this.activateView();
 		});

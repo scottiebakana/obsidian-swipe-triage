@@ -604,3 +604,44 @@ test("trashing empty digests skips files that gained pending cards since the sca
 	assert.equal(await service.trashFiles(zeroCardFiles, deck), 1);
 	assert.deepEqual(fake.trashedPaths, ["AI-Digest/stays-empty.md"]);
 });
+
+test("digest reviewed status preserves UTF-8 BOM, quoted status keys, and nested status lines on swipe and undo", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("ai-digest", "AI-Digest");
+
+	// UTF-8 BOM without frontmatter
+	const bomNoFm = "\uFEFF## 1. BOM card\r\n\r\n**Verdict:** pending\r\n";
+	fake.seedFile("AI-Digest/bom.md", bomNoFm);
+	const [bomCard] = (await service.scanDeck(deck)).pendingCards;
+	const bomUndo = await service.applySwipe(deck, bomCard, "left");
+	assert.equal(
+		fake.readRaw("AI-Digest/bom.md"),
+		"\uFEFF---\r\nstatus: reviewed\r\n---\r\n## 1. BOM card\r\n\r\n**Verdict:** no\r\n"
+	);
+	await service.undoSwipe(bomUndo);
+	assert.equal(fake.readRaw("AI-Digest/bom.md"), bomNoFm);
+
+	// Quoted top-level "status" key and nested status key left untouched
+	const quoted = [
+		"---",
+		'meta:',
+		'  status: new',
+		'"status": "new" # inline comment',
+		"---",
+		"",
+		"## 1. Quoted card",
+		"",
+		"**Verdict:** pending",
+		"",
+	].join("\n");
+	fake.deleteRaw("AI-Digest/bom.md");
+	fake.seedFile("AI-Digest/quoted.md", quoted);
+	const [quotedCard] = (await service.scanDeck(deck)).pendingCards;
+	const quotedUndo = await service.applySwipe(deck, quotedCard, "left");
+	const afterQuoted = fake.readRaw("AI-Digest/quoted.md") ?? "";
+	assert.match(afterQuoted, /  status: new\n/);
+	assert.match(afterQuoted, /"status": reviewed # inline comment\n/);
+	await service.undoSwipe(quotedUndo);
+	assert.equal(fake.readRaw("AI-Digest/quoted.md"), quoted);
+});

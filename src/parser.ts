@@ -1197,7 +1197,8 @@ export function stripMarkdownForPreview(md: string, maxChars = 180): string {
 		.replace(/\[\[([^\]]+)\]\]/g, "$1")
 		.replace(/^#{1,6}\s+/gm, "")
 		.replace(/^[>\-*+]\s+/gm, "")
-		.replace(/(\*\*|__|\*|_|~~)/g, "")
+		.replace(/(\*\*|__|~~|\*)/g, "")
+		.replace(/(^|[^\w])_+|_+(?=[^\w]|$)/g, "$1")
 		.replace(/\s+/g, " ")
 		.trim();
 	if (cleaned.length <= maxChars) return cleaned;
