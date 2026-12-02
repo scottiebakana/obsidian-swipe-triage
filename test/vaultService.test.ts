@@ -562,3 +562,45 @@ test("deferred trash leaves replacement notes and externally changed verdicts al
 	assert.match(fake.readRaw(first.filePath)!, /Replacement/);
 	assert.match(fake.readRaw(second.filePath)!, /Kept/);
 });
+
+test("digest verdict from a padded label still undoes cleanly", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("ai-digest", "AI-Digest");
+	deck.reviewedStatus = "";
+	deck.directions.left = { ...deck.directions.left, label: " Nope ", verdict: "" };
+	const initial = "## 1. Alpha\n\n**Verdict:** pending\n\n## 2. Beta\n\n**Verdict:** pending\n";
+	fake.seedFile("AI-Digest/d.md", initial);
+	const [alpha] = (await service.scanDeck(deck)).pendingCards;
+	const entry = await service.applySwipe(deck, alpha, "left");
+	assert.match(fake.readRaw("AI-Digest/d.md")!, /\*\*Verdict:\*\* nope\n/);
+	await service.undoSwipe(entry);
+	assert.equal(fake.readRaw("AI-Digest/d.md"), initial);
+});
+
+test("undo never strips a body line when the digest frontmatter was removed externally", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("ai-digest", "AI-Digest");
+	fake.seedFile("AI-Digest/d.md", "---\ntitle: x\n---\n## 1. Alpha\n\n**Verdict:** pending\n");
+	const [alpha] = (await service.scanDeck(deck)).pendingCards;
+	const entry = await service.applySwipe(deck, alpha, "left");
+	assert.match(fake.readRaw("AI-Digest/d.md")!, /status: reviewed/);
+	const edited = "Intro\nstatus: reviewed\n## 1. Alpha\n\n**Verdict:** no\n";
+	fake.seedFile("AI-Digest/d.md", edited);
+	await assert.rejects(() => service.undoSwipe(entry), StaleDeckError);
+	assert.equal(fake.readRaw("AI-Digest/d.md"), edited);
+});
+
+test("trashing empty digests skips files that gained pending cards since the scan", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("ai-digest", "AI-Digest");
+	fake.seedFile("AI-Digest/empty.md", "# Nothing today\n");
+	fake.seedFile("AI-Digest/stays-empty.md", "# Nothing\n");
+	const { zeroCardFiles } = await service.scanDeck(deck);
+	assert.equal(zeroCardFiles.length, 2);
+	fake.seedFile("AI-Digest/empty.md", "## 1. New\n\n**Verdict:** pending\n");
+	assert.equal(await service.trashFiles(zeroCardFiles, deck), 1);
+	assert.deepEqual(fake.trashedPaths, ["AI-Digest/stays-empty.md"]);
+});

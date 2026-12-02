@@ -50,8 +50,8 @@ function sinkNotePath(target: string): string {
 }
 
 /**
- * Verdict written to a note's frontmatter (`notes` mode). Verdict-only actions
- * fall back to the label, because a blank verdict would leave the note pending forever.
+ * Verdict written for a swipe. Verdict-only actions fall back to the trimmed label,
+ * because a blank verdict would leave the card pending forever.
  */
 function noteVerdictValue(cfg: DirectionConfig): string {
 	const verdict = cfg.verdict.trim();
@@ -135,9 +135,9 @@ function restoreReviewedStatus(content: string, patch?: DigestStatusPatch): stri
 	if (patch.kind === "frontmatter" && content.startsWith(patch.after)) {
 		return patch.before + content.slice(patch.after.length);
 	}
-	if (patch.kind === "line") {
-		const lines = splitLinesPreservingEol(content);
-		const end = findBodyStartLine(lines);
+	const lines = splitLinesPreservingEol(content);
+	const end = findBodyStartLine(lines);
+	if (patch.kind === "line" && end) {
 		const indexes = lines.slice(1, end - 1).flatMap(
 			(line, index) => line.text + line.eol === patch.after ? [index + 1] : []
 		);
@@ -399,7 +399,7 @@ export class SwipeTriageVaultService {
 			throw new Error("Move and trash actions require a one-note-per-card deck.");
 		}
 		const sink = this.getSwipeSink(file, dirConfig);
-		const verdictValue = dirConfig.verdict.trim() || dirConfig.label.toLowerCase();
+		const verdictValue = noteVerdictValue(dirConfig);
 		this.validateSwipeVerdict(deck, verdictValue);
 
 		let previousVerdict = card.verdict;
@@ -778,13 +778,19 @@ export class SwipeTriageVaultService {
 		return true;
 	}
 
-	async trashFiles(files: TFile[]): Promise<number> {
-		let count = 0;
-		for (const file of files) {
-			await this.app.fileManager.trashFile(file);
-			count++;
-		}
-		return count;
+	/** Trashes digests that are still empty; files that gained cards since the scan are kept. */
+	trashFiles(files: TFile[], deck: DeckConfig): Promise<number> {
+		return this.enqueueWrite(async () => {
+			let count = 0;
+			for (const file of files) {
+				if (this.app.vault.getAbstractFileByPath(file.path) !== file) continue;
+				const content = await this.app.vault.read(file);
+				if (!parseDigestFile(content, file.path, file.name, deck, "").isZeroCard) continue;
+				await this.app.fileManager.trashFile(file);
+				count++;
+			}
+			return count;
+		});
 	}
 
 	async writeDeckFile(deck: DeckConfig, overwrite = true): Promise<TFile> {

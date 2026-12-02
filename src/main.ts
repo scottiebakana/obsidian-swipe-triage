@@ -81,6 +81,7 @@ export default class SwipeTriagePlugin extends Plugin {
 					new TrashEmptyFilesModal(
 						this.app,
 						scan.zeroCardFiles,
+						deck,
 						this.vaultService,
 						() => this.refreshOpenViews()
 					).open();

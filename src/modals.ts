@@ -457,17 +457,20 @@ export class KeyboardShortcutsModal extends Modal {
 
 export class TrashEmptyFilesModal extends Modal {
 	private files: TFile[];
+	private deck: DeckConfig;
 	private vaultService: SwipeTriageVaultService;
 	private onComplete?: (trashedCount: number) => void;
 
 	constructor(
 		app: App,
 		files: TFile[],
+		deck: DeckConfig,
 		vaultService: SwipeTriageVaultService,
 		onComplete?: (trashedCount: number) => void
 	) {
 		super(app);
 		this.files = files;
+		this.deck = deck;
 		this.vaultService = vaultService;
 		this.onComplete = onComplete;
 	}
@@ -520,7 +523,7 @@ export class TrashEmptyFilesModal extends Modal {
 		btn.disabled = true;
 		btn.setText("Trashing...");
 		try {
-			const count = await this.vaultService.trashFiles(this.files);
+			const count = await this.vaultService.trashFiles(this.files, this.deck);
 			new Notice(
 				`Moved ${count} empty digest note${count === 1 ? "" : "s"} to trash.`
 			);

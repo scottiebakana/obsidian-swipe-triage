@@ -800,9 +800,11 @@ export class SwipeTriageView extends ItemView {
 	}
 
 	private openTrashEmptyModal(): void {
+		if (!this.activeDeck) return;
 		new TrashEmptyFilesModal(
 			this.app,
 			this.zeroCardFiles,
+			this.activeDeck,
 			this.plugin.vaultService,
 			() => {
 				void this.reloadDeck();
@@ -1631,8 +1633,10 @@ export class SwipeTriageView extends ItemView {
 		};
 		body.addEventListener("scroll", updateScrollFade, { passive: true });
 		let resizeObserver: ResizeObserver | null = null;
-		if (typeof ResizeObserver !== "undefined") {
-			resizeObserver = new ResizeObserver(updateScrollFade);
+		// The card's own window, so pop-out panes observe on their own render loop
+		const WinResizeObserver = (body.win as Window & typeof globalThis | undefined)?.ResizeObserver;
+		if (WinResizeObserver) {
+			resizeObserver = new WinResizeObserver(updateScrollFade);
 			resizeObserver.observe(body);
 			for (const child of Array.from(body.children)) resizeObserver.observe(child);
 		}
