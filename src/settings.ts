@@ -7,7 +7,8 @@ import {
 	type SettingDefinitionItem,
 } from "obsidian";
 import type SwipeTriagePlugin from "./main";
-import { AiPromptModal, CreateTriageFolderModal } from "./modals";
+import { AiPromptModal, CreateTriageFolderModal, describeShortAction } from "./modals";
+import { validateDeckPatterns } from "./parser";
 import type { DeckConfig } from "./types";
 
 interface Row {
@@ -92,8 +93,10 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 									this.app,
 									this.plugin.vaultService,
 									(deck) => {
-										this.plugin.settings.activeDeckId = deck.id;
-										void this.saveAndRefresh();
+										void this.plugin.selectScaffoldedDeck(deck).then(() => {
+											this.plugin.refreshOpenViews();
+											this.rerender();
+										});
 									}
 								).open();
 							})
@@ -117,21 +120,37 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 	}
 
 	private deckRow(deck: DeckConfig): Row {
-		const fromFile = deck.source === "deck-file" && deck.deckFilePath;
+		const path = deck.deckFilePath ?? this.plugin.vaultService.getExistingDeckFile(deck.folderPath)?.path;
+		const isExplicit = this.plugin.settings.decks.some((item) => item.id === deck.id);
+		const mode = deck.mode === "cards" ? `Digest cards (H${deck.headingLevel})` : "One note per card";
+		const sort = { newest: "Newest first", oldest: "Oldest first", score: "Highest score first" }[deck.defaultSort];
+		const location = path ?? (deck.folderPath || "/");
 		return {
 			name: deck.name,
-			desc: fromFile
-				? `${deck.folderPath || "/"} — configured in ${deck.deckFilePath}`
-				: `${deck.folderPath || "/"} — stored in plugin settings. Write a _deck.md to edit it.`,
+			desc: `${location} · ${mode} · ${sort}`,
 			render: (s) => {
+				const errors = validateDeckPatterns(deck);
+				if (errors.length > 0) {
+					s.descEl.createDiv({ cls: "st-settings-error", text: errors.join(" ") });
+				}
+				if (deck.source === "deck-file") {
+					const preview = s.descEl.createDiv({ cls: "st-preset-preview st-deck-summary-directions" });
+					for (const [dir, arrow] of [["left", "←"], ["down", "↓"], ["up", "↑"], ["right", "→"]] as const) {
+						const config = deck.directions[dir];
+						const chip = preview.createDiv({ cls: `st-preset-chip st-color--${config.color}` });
+						chip.createSpan({ cls: "st-preset-chip-arrow", text: arrow });
+						chip.createSpan({ cls: "st-preset-chip-label", text: config.label });
+						chip.createSpan({ cls: "st-preset-chip-meta", text: describeShortAction(config) });
+					}
+				}
+
 				s.addButton((btn) =>
 					btn.setButtonText("Copy AI prompt").onClick(() => {
 						new AiPromptModal(this.app, deck).open();
 					})
 				);
 
-				if (fromFile) {
-					const path = deck.deckFilePath as string;
+				if (path) {
 					s.addButton((btn) =>
 						btn.setButtonText("Open _deck.md").onClick(() => {
 							void this.plugin.vaultService
@@ -139,37 +158,42 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 								.catch(() => new Notice("Could not open _deck.md."));
 						})
 					);
-					return;
+				} else {
+					s.addButton((btn) =>
+						btn
+							.setButtonText("Write _deck.md")
+							.setCta()
+							.onClick(async () => {
+								try {
+									const file = await this.plugin.vaultService.writeDeckFile(deck, false);
+									const saved = this.plugin.settings.decks.find((item) => item.id === deck.id);
+									if (saved) {
+										saved.source = "deck-file";
+										saved.deckFilePath = file.path;
+									}
+									new Notice(`Wrote ${file.path}. Edit it to change this deck.`);
+									await this.saveAndRefresh();
+								} catch (err) {
+									console.error("Swipe Triage: failed to write _deck.md", err);
+									new Notice("Could not write _deck.md.");
+								}
+							})
+					);
 				}
 
-				s.addButton((btn) =>
-					btn
-						.setButtonText("Write _deck.md")
-						.setCta()
-						.onClick(async () => {
-							try {
-								const file = await this.plugin.vaultService.writeDeckFile(deck);
-								new Notice(`Wrote ${file.path}. Edit it to change this deck.`);
-								this.plugin.refreshOpenViews();
-								this.rerender();
-							} catch (err) {
-								console.error("Swipe Triage: failed to write _deck.md", err);
-								new Notice("Could not write _deck.md.");
+				if (isExplicit && (deck.source !== "deck-file" || !this.plugin.settings.autoDiscoverDeckFiles)) {
+					s.addButton((btn) => {
+						btn.setButtonText("Remove").buttonEl.addClass("mod-warning");
+						btn.onClick(async () => {
+							const settings = this.plugin.settings;
+							settings.decks = settings.decks.filter((item) => item.id !== deck.id);
+							if (settings.activeDeckId === deck.id) {
+								settings.activeDeckId = this.plugin.vaultService.getAllDecks(settings)[0]?.id ?? "";
 							}
-						})
-				);
-				s.addButton((btn) => {
-					// mod-warning, not setDestructive(): that needs Obsidian 1.13, minAppVersion is 1.6.6
-					btn.setButtonText("Remove").buttonEl.addClass("mod-warning");
-					btn.onClick(async () => {
-						const settings = this.plugin.settings;
-						settings.decks = settings.decks.filter((d) => d.id !== deck.id);
-						if (settings.activeDeckId === deck.id) {
-							settings.activeDeckId = settings.decks[0]?.id ?? "";
-						}
-						await this.saveAndRefresh();
+							await this.saveAndRefresh();
+						});
 					});
-				});
+				}
 			},
 		};
 	}

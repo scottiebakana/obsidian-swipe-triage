@@ -55,12 +55,13 @@ function parseSimpleYamlFrontmatter(
 	const fm: Record<string, unknown> = {};
 	const lines = match[1].split(/\r?\n/);
 	for (const line of lines) {
-		const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+		const kv = /^(["']?)([A-Za-z0-9_-]+)\1:\s*(.*)$/.exec(line);
 		if (!kv) continue;
-		const key = kv[1];
-		let val: unknown = kv[2].trim();
+		const key = kv[2];
+		let val: unknown = kv[3].replace(/\s+#.*$/, "").trim();
 		if (val === "true") val = true;
 		else if (val === "false") val = false;
+		else if (val === "null" || val === "~") val = null;
 		else if (
 			typeof val === "string" &&
 			((val.startsWith('"') && val.endsWith('"')) ||
@@ -74,6 +75,32 @@ function parseSimpleYamlFrontmatter(
 	}
 	return fm;
 }
+
+export function parseYaml(yaml: string): unknown {
+	if (!yaml.includes(":")) return yaml.trim() || null;
+	return parseSimpleYamlFrontmatter(`---\n${yaml.trimEnd()}\n---\n`);
+}
+
+export class Component {}
+export class ItemView {}
+export class Modal {}
+export class Plugin {}
+export class PluginSettingTab {}
+export class Scope {
+	register(_modifiers: unknown, _key: unknown, handler: (event: KeyboardEvent) => unknown) {
+		return handler;
+	}
+	unregister() {}
+}
+export class WorkspaceLeaf {}
+export class Setting {}
+export class Menu {}
+export class MarkdownRenderer {}
+export class Keymap {}
+export function setIcon() {}
+export function requireApiVersion() { return false; }
+export class Notice {}
+export const Platform = { isMacOS: true };
 
 function applyFrontmatterObject(
 	content: string,
@@ -189,6 +216,7 @@ export class FakeApp {
 			entry.content = next;
 			return next;
 		},
+		read: async (file: TFile): Promise<string> => this.vault.cachedRead(file),
 		modify: async (file: TFile, data: string): Promise<void> => {
 			const entry = this.files.get(file.path);
 			if (!entry) throw new Error(`File not found: ${file.path}`);
@@ -236,6 +264,9 @@ export class FakeApp {
 			const newNorm = normalizePath(newPath);
 			const entry = this.files.get(oldNorm);
 			if (!entry) throw new Error(`File not found: ${oldNorm}`);
+			if (this.files.has(newNorm) || this.folders.has(newNorm)) {
+				throw new Error(`Destination already exists: ${newNorm}`);
+			}
 
 			if (file.parent) {
 				file.parent.children = file.parent.children.filter((c) => c !== file);

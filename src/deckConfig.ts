@@ -1,3 +1,4 @@
+import { getFrontmatterValue } from "./parser";
 import { createDeckFromPreset } from "./presets";
 import type {
 	DeckConfig,
@@ -71,25 +72,26 @@ function mergeDirection(
 	const rec = asRecord(overrideObj);
 	if (!rec) return { ...base };
 
-	const label = asString(rec.label) ?? base.label;
-	const verdict = asString(rec.verdict) ?? base.verdict;
-	const rawColor = asString(rec.color) as DirectionColor | undefined;
+	const read = (...keys: string[]) => getFrontmatterValue(rec, keys);
+	const label = asString(read("label")) ?? base.label;
+	const verdict = asString(read("verdict")) ?? base.verdict;
+	const rawColor = asString(read("color"))?.toLowerCase() as DirectionColor | undefined;
 	const color =
 		rawColor && VALID_COLORS.has(rawColor) ? rawColor : base.color;
-	const rawAction = asString(rec.action) as DirectionActionType | undefined;
+	const rawAction = asString(read("action"))?.toLowerCase() as DirectionActionType | undefined;
 	const action =
 		rawAction && VALID_ACTIONS.has(rawAction) ? rawAction : base.action;
 
 	const targetFolder = resolveRelativeTarget(
 		folderPath,
-		asString(rec.target_folder ?? rec.targetFolder) ?? base.targetFolder
+		asString(read("target_folder", "targetFolder")) ?? base.targetFolder
 	);
 	const targetNote = resolveRelativeTarget(
 		folderPath,
-		asString(rec.target_note ?? rec.targetNote) ?? base.targetNote
+		asString(read("target_note", "targetNote")) ?? base.targetNote
 	);
 	const targetHeading =
-		asString(rec.target_heading ?? rec.targetHeading) ?? base.targetHeading;
+		asString(read("target_heading", "targetHeading")) ?? base.targetHeading;
 
 	return {
 		label,
@@ -112,18 +114,18 @@ export function parseDeckConfigFromFrontmatter(
 	deckFilePath: string
 ): DeckConfig | null {
 	if (!fm) return null;
+	const read = (...keys: string[]) => getFrontmatterValue(fm, keys);
 
 	const optIn =
-		fm["swipe-triage"] === true ||
-		fm["swipe_triage"] === true ||
-		fm.type === "swipe-triage-deck";
+		read("swipe-triage", "swipe_triage") === true ||
+		read("type") === "swipe-triage-deck";
 	if (!optIn) {
 		return null;
 	}
 
 	const cleanedFolder = folderPath.replace(/^\/+|\/+$/g, "");
-	const rawMode = asString(fm.mode)?.toLowerCase();
-	const rawPreset = asString(fm.preset)?.toLowerCase() as PresetId | undefined;
+	const rawMode = asString(read("mode"))?.toLowerCase();
+	const rawPreset = asString(read("preset"))?.toLowerCase() as PresetId | undefined;
 
 	let preset: PresetId = "inbox";
 	if (rawPreset && VALID_PRESETS.has(rawPreset)) {
@@ -134,30 +136,36 @@ export function parseDeckConfigFromFrontmatter(
 
 	const folderLabel =
 		cleanedFolder.split("/").pop() || "Vault root";
-	const name = asString(fm.name ?? fm.title) || folderLabel;
+	const name = asString(read("name", "title")) || folderLabel;
 	const id = `deck-file:${cleanedFolder || "__root__"}`;
 
-	const base = createDeckFromPreset(preset, cleanedFolder, name, id);
+	const base = createDeckFromPreset(preset, cleanedFolder || "/", name, id);
 
 	const mode: DeckMode =
 		rawMode === "cards" || rawMode === "notes" ? rawMode : base.mode;
-	const headingNum = Number(fm.heading_level ?? fm.headingLevel);
+	const headingNum = Number(read("heading_level", "headingLevel"));
 	const headingLevel: 2 | 3 = headingNum === 3 ? 3 : headingNum === 2 ? 2 : base.headingLevel;
 
-	const rawSort = asString(fm.default_sort ?? fm.defaultSort)?.toLowerCase();
+	const rawSort = asString(read("default_sort", "defaultSort"))?.toLowerCase();
 	const defaultSort: SortMode =
-		rawSort === "score" || rawSort === "newest" ? rawSort : base.defaultSort;
+		rawSort === "score" || rawSort === "newest" || rawSort === "oldest"
+			? rawSort
+			: base.defaultSort;
 
 	const verdictField =
-		asString(fm.verdict_field ?? fm.verdictField) ??
+		asString(read("verdict_field", "verdictField")) ??
 		(mode === "cards" && base.mode !== "cards" ? "Verdict" : base.verdictField);
 
-	const directionsContainer = asRecord(fm.directions);
+	const directionsContainer = asRecord(read("directions"));
 	const dirs: SwipeDirection[] = ["left", "down", "right", "up"];
 	const directions = { ...base.directions };
 	for (const d of dirs) {
-		const rawDir = directionsContainer?.[d] ?? fm[d];
-		directions[d] = mergeDirection(base.directions[d], rawDir, cleanedFolder);
+		const rawDir = getFrontmatterValue(directionsContainer, [d]) ?? read(d);
+		const dir = base.directions[d];
+		const inherited = mode === "cards" && (dir.action === "move" || dir.action === "trash")
+			? { ...dir, action: "verdict" as const }
+			: dir;
+		directions[d] = mergeDirection(inherited, rawDir, cleanedFolder);
 	}
 
 	return {
@@ -167,15 +175,15 @@ export function parseDeckConfigFromFrontmatter(
 		folderPath: cleanedFolder,
 		mode,
 		filePattern:
-			asString(fm.file_pattern ?? fm.filePattern) ?? base.filePattern,
+			asString(read("file_pattern", "filePattern")) ?? base.filePattern,
 		excludePattern:
-			asString(fm.exclude_pattern ?? fm.excludePattern) ?? base.excludePattern,
+			asString(read("exclude_pattern", "excludePattern")) ?? base.excludePattern,
 		headingLevel,
 		verdictField,
 		pendingValue:
-			asString(fm.pending_value ?? fm.pendingValue) ?? base.pendingValue,
+			asString(read("pending_value", "pendingValue")) ?? base.pendingValue,
 		reviewedStatus:
-			asString(fm.reviewed_status ?? fm.reviewedStatus) ?? base.reviewedStatus,
+			asString(read("reviewed_status", "reviewedStatus")) ?? base.reviewedStatus,
 		defaultSort,
 		directions,
 		source: "deck-file",

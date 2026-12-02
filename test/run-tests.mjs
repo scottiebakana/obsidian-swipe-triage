@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import esbuild from "esbuild";
 
-const testFiles = ["test/parser.test.ts", "test/vaultService.test.ts"];
+const testFiles = ["test/parser.test.ts", "test/vaultService.test.ts", "test/view.test.ts"];
 const builtFiles = [];
 
 try {

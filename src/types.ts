@@ -12,7 +12,7 @@ export type DirectionColor =
 
 export type DirectionActionType = "verdict" | "move" | "append-note" | "trash";
 
-export type SortMode = "newest" | "score";
+export type SortMode = "newest" | "oldest" | "score";
 
 export type PresetId = "inbox" | "ai-digest" | "reading-queue";
 
@@ -117,22 +117,32 @@ export interface SwipeTriageSettings {
 	decks: DeckConfig[];
 }
 
+export interface DigestStatusPatch {
+	kind: "line" | "frontmatter";
+	before: string;
+	after: string;
+}
+
 export interface SwipeUndoEntry {
 	kind: "swipe";
 	deck: DeckConfig;
 	direction: SwipeDirection;
 	directionConfig: DirectionConfig;
 	card: TriageCard;
-	previousVerdict: string | undefined;
+	previousVerdict?: string;
 	hadPreviousVerdictProp: boolean;
+	/** Exact frontmatter key updated in notes mode (preserves original casing). */
+	actualVerdictKey?: string;
+	/** Exact original verdict line in cards mode, restored verbatim on undo. */
+	previousVerdictLine?: string;
 	movedToPath: string | null;
 	appendedSinkNotePath: string | null;
 	appendedSinkHeading: string | null;
 	appendedSinkLine: string | null;
 	createdSinkSection: boolean;
-	changedFileStatus: boolean;
-	hadPreviousFileStatus: boolean;
-	previousFileStatus: string | null;
+	statusPatch?: DigestStatusPatch;
+	previousVerdictProp?: unknown;
+	writtenVerdict?: string;
 	trashed: boolean;
 	/** Trash swipe whose verdict is written but whose file is not trashed yet. */
 	pendingTrash?: boolean;

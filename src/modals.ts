@@ -1,12 +1,29 @@
-import { App, Modal, Notice, Setting, TFile } from "obsidian";
+import { App, Modal, Notice, Platform, Setting, TFile, TFolder, normalizePath } from "obsidian";
 import { generateAiPrompt } from "./deckConfig";
-import { PRESET_LIST } from "./presets";
+import { PRESET_LIST, createDeckFromPreset } from "./presets";
 import {
 	DeckAlreadyExistsError,
 	type DeckConfig,
+	type DirectionConfig,
 	type PresetId,
+	type SwipeDirection,
 } from "./types";
 import type { SwipeTriageVaultService } from "./vaultService";
+
+export function describeShortAction(cfg: DirectionConfig): string {
+	if (cfg.action === "move" && cfg.targetFolder) {
+		const leaf = cfg.targetFolder.split("/").pop() || cfg.targetFolder;
+		return `→ ${leaf}/`;
+	}
+	if (cfg.action === "append-note" && cfg.targetNote) {
+		const leaf = cfg.targetNote.split("/").pop() || cfg.targetNote;
+		return `+ ${leaf}`;
+	}
+	if (cfg.action === "trash") {
+		return "Trash";
+	}
+	return cfg.verdict || "verdict";
+}
 
 export class CreateTriageFolderModal extends Modal {
 	private vaultService: SwipeTriageVaultService;
@@ -16,15 +33,33 @@ export class CreateTriageFolderModal extends Modal {
 	private deckName = PRESET_LIST[0].name;
 	private includeSamples = true;
 	private overwriteExisting = false;
+	private hasCustomInitialFolder = false;
+	private isCreating = false;
 
 	constructor(
 		app: App,
 		vaultService: SwipeTriageVaultService,
-		onCreated?: (deck: DeckConfig) => void
+		onCreated?: (deck: DeckConfig) => void,
+		initialFolderPath?: string
 	) {
 		super(app);
 		this.vaultService = vaultService;
 		this.onCreated = onCreated;
+
+		const cleaned = initialFolderPath?.trim().replace(/^\/+|\/+$/g, "");
+		if (cleaned) {
+			this.hasCustomInitialFolder = true;
+			this.folderPath = cleaned;
+			this.deckName = cleaned.split("/").pop() || PRESET_LIST[0].name;
+			// If the folder already contains Markdown notes, default to not adding sample cards
+			const existing = app.vault.getAbstractFileByPath(normalizePath(cleaned));
+			if (
+				existing instanceof TFolder &&
+				existing.children.some((c) => c instanceof TFile && c.extension === "md")
+			) {
+				this.includeSamples = false;
+			}
+		}
 	}
 
 	onOpen(): void {
@@ -36,17 +71,45 @@ export class CreateTriageFolderModal extends Modal {
 
 		contentEl.createEl("p", {
 			cls: "st-modal-desc",
-			text: "Creates a plug-and-play folder with a _deck.md config, destination folders or saved note, and starter sample items you can swipe immediately.",
+			text: "Creates a plug-and-play folder with a _deck.md config, destination folders or saved note, and optional starter cards you can swipe immediately.",
 		});
 
 		let folderInputEl: HTMLInputElement | null = null;
 		let nameInputEl: HTMLInputElement | null = null;
 		let presetDescEl: HTMLElement | null = null;
+		let presetPreviewEl: HTMLElement | null = null;
 		let createBtnEl: HTMLButtonElement | null = null;
 		let existingNoticeEl: HTMLElement | null = null;
 
+		const renderPresetPreview = () => {
+			if (!presetPreviewEl) return;
+			presetPreviewEl.empty();
+			const sampleDeck = createDeckFromPreset(
+				this.preset,
+				this.folderPath || PRESET_LIST[0].defaultFolder
+			);
+			const dirs: { dir: SwipeDirection; arrow: string }[] = [
+				{ dir: "left", arrow: "←" },
+				{ dir: "down", arrow: "↓" },
+				{ dir: "up", arrow: "↑" },
+				{ dir: "right", arrow: "→" },
+			];
+			for (const { dir, arrow } of dirs) {
+				const cfg = sampleDeck.directions[dir];
+				const chip = presetPreviewEl.createDiv({
+					cls: `st-preset-chip st-color--${cfg.color}`,
+				});
+				chip.createSpan({ cls: "st-preset-chip-arrow", text: arrow });
+				chip.createSpan({ cls: "st-preset-chip-label", text: cfg.label });
+				chip.createSpan({
+					cls: "st-preset-chip-meta",
+					text: describeShortAction(cfg),
+				});
+			}
+		};
+
 		const updateExistingDeckState = () => {
-			if (!existingNoticeEl || !createBtnEl) return;
+			if (!existingNoticeEl || !createBtnEl || this.isCreating) return;
 			existingNoticeEl.empty();
 			const existingFile = this.vaultService.getExistingDeckFile(
 				this.folderPath
@@ -131,11 +194,17 @@ export class CreateTriageFolderModal extends Modal {
 					this.preset = nextPreset;
 
 					if (nextMeta) {
-						if (!prevMeta || this.folderPath === prevMeta.defaultFolder) {
+						if (
+							!this.hasCustomInitialFolder &&
+							(!prevMeta || this.folderPath === prevMeta.defaultFolder)
+						) {
 							this.folderPath = nextMeta.defaultFolder;
 							if (folderInputEl) folderInputEl.value = this.folderPath;
 						}
-						if (!prevMeta || this.deckName === prevMeta.name) {
+						if (
+							!this.hasCustomInitialFolder &&
+							(!prevMeta || this.deckName === prevMeta.name)
+						) {
 							this.deckName = nextMeta.name;
 							if (nameInputEl) nameInputEl.value = this.deckName;
 						}
@@ -144,10 +213,14 @@ export class CreateTriageFolderModal extends Modal {
 						}
 					}
 					this.overwriteExisting = false;
+					renderPresetPreview();
 					updateExistingDeckState();
 				});
 			});
 		presetDescEl = presetSetting.descEl;
+
+		presetPreviewEl = contentEl.createDiv({ cls: "st-preset-preview" });
+		renderPresetPreview();
 
 		new Setting(contentEl)
 			.setName("Folder path")
@@ -207,10 +280,12 @@ export class CreateTriageFolderModal extends Modal {
 	}
 
 	private async handleCreate(btn: HTMLButtonElement): Promise<void> {
+		if (this.isCreating) return;
 		if (!this.folderPath.trim()) {
 			new Notice("Enter a folder path first.");
 			return;
 		}
+		this.isCreating = true;
 		btn.disabled = true;
 		btn.setText("Creating...");
 		try {
@@ -237,6 +312,8 @@ export class CreateTriageFolderModal extends Modal {
 			new Notice("Could not create triage folder. Check console for details.");
 			btn.disabled = false;
 			btn.setText("Create folder");
+		} finally {
+			this.isCreating = false;
 		}
 	}
 
@@ -294,6 +371,83 @@ export class AiPromptModal extends Modal {
 					new Notice("Select and copy the prompt text manually.");
 				});
 		});
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
+export class KeyboardShortcutsModal extends Modal {
+	private deck: DeckConfig | null;
+
+	constructor(app: App, deck: DeckConfig | null) {
+		super(app);
+		this.deck = deck;
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass("st-modal");
+
+		new Setting(contentEl).setName("Keyboard shortcuts").setHeading();
+
+		const list = contentEl.createDiv({ cls: "st-shortcuts-list" });
+		const addRow = (
+			label: string,
+			keys: string[],
+			accentColor?: string
+		) => {
+			const row = list.createDiv({ cls: "st-shortcut-row" });
+			const nameEl = row.createSpan({
+				cls: accentColor
+					? `st-shortcut-name st-color--${accentColor}`
+					: "st-shortcut-name",
+			});
+			if (accentColor) {
+				nameEl.createSpan({ cls: "st-shortcut-dot" });
+			}
+			nameEl.createSpan({ text: label });
+
+			const keysEl = row.createSpan({ cls: "st-shortcut-keys" });
+			for (const k of keys) {
+				keysEl.createEl("kbd", { cls: "st-kbd", text: k });
+			}
+		};
+
+		if (this.deck) {
+			const dirs: { dir: SwipeDirection; keys: string[] }[] = [
+				{ dir: "right", keys: ["→", "D"] },
+				{ dir: "left", keys: ["←", "A"] },
+				{ dir: "up", keys: ["↑", "W"] },
+				{ dir: "down", keys: ["↓", "S"] },
+			];
+			for (const { dir, keys } of dirs) {
+				const cfg = this.deck.directions[dir];
+				addRow(
+					`${cfg.label} (${describeShortAction(cfg)})`,
+					keys,
+					cfg.color
+				);
+			}
+			list.createEl("hr", { cls: "st-shortcuts-divider" });
+		}
+
+		addRow("Skip to end of queue", ["Space"]);
+		addRow("Undo last action", [Platform.isMacOS ? "⌘Z" : "Ctrl+Z", "Z"]);
+		addRow("Open source note", ["O"]);
+		addRow("Open external source link", ["V"]);
+		addRow("Toggle steps drawer", ["E"]);
+		addRow("Refresh deck", ["R"]);
+		addRow("Show keyboard shortcuts", ["?"]);
+
+		const actions = contentEl.createDiv({ cls: "st-modal-actions" });
+		const closeBtn = actions.createEl("button", {
+			text: "Done",
+			cls: "mod-cta",
+		});
+		closeBtn.addEventListener("click", () => this.close());
 	}
 
 	onClose(): void {

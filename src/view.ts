@@ -18,13 +18,15 @@ import type SwipeTriagePlugin from "./main";
 import {
 	AiPromptModal,
 	CreateTriageFolderModal,
+	KeyboardShortcutsModal,
 	TrashEmptyFilesModal,
 } from "./modals";
-import { sortCards } from "./parser";
+import { sortCards, stripMarkdownForPreview } from "./parser";
 import {
 	StaleDeckError,
 	type DeckConfig,
 	type DirectionColor,
+	type DirectionConfig,
 	type SessionStats,
 	type SortMode,
 	type SwipeDirection,
@@ -55,10 +57,38 @@ const DIRECTION_KEY: Record<SwipeDirection, string> = {
 	right: "D",
 };
 
-const SORT_MODES: [SortMode, string][] = [
-	["newest", "Newest"],
-	["score", "Top score"],
-];
+const SORT_LABELS: Record<SortMode, string> = {
+	newest: "Newest",
+	oldest: "Oldest",
+	score: "Top score",
+};
+
+interface UndoSlot {
+	id: number;
+	entry: UndoEntry;
+}
+
+class CardRenderComponent extends Component {
+	disposed = false;
+
+	override addChild<T extends Component>(child: T): T {
+		if (!this.disposed) return super.addChild(child);
+		child.unload();
+		return child;
+	}
+
+	override onunload(): void {
+		this.disposed = true;
+	}
+}
+
+interface MountedCard {
+	card: TriageCard;
+	deck: DeckConfig;
+	el: HTMLElement;
+	component: CardRenderComponent;
+	scrollCleanup: () => void;
+}
 
 function isEditableTarget(target: EventTarget | null): boolean {
 	// Duck-typed on purpose: `instanceof HTMLElement` is false for elements in pop-out windows
@@ -70,28 +100,73 @@ function isEditableTarget(target: EventTarget | null): boolean {
 	return Boolean(el?.isContentEditable);
 }
 
+function prefersReducedMotion(): boolean {
+	return (
+		typeof window !== "undefined" &&
+		window.matchMedia("(prefers-reduced-motion: reduce)").matches
+	);
+}
+
+function iconForDirection(
+	dir: SwipeDirection,
+	cfg: DirectionConfig,
+	mode: DeckConfig["mode"]
+): string {
+	if (cfg.action === "trash" && mode === "notes") {
+		return "trash-2";
+	}
+	return DIRECTION_ICON[dir];
+}
+
 export class SwipeTriageView extends ItemView {
 	private plugin: SwipeTriagePlugin;
 	private decks: DeckConfig[] = [];
 	private activeDeck: DeckConfig | null = null;
 	private folderExists = true;
+	private patternErrors: string[] = [];
 	private queue: TriageCard[] = [];
 	private zeroCardFiles: TFile[] = [];
 	private sortMode: SortMode = "newest";
-	private undoStack: UndoEntry[] = [];
+	private undoStack: UndoSlot[] = [];
+	private nextUndoSlotId = 1;
 	private sessionStats: SessionStats = { left: 0, down: 0, right: 0, up: 0 };
 	private isLoading = false;
 	private isAnimating = false;
 	private writeQueue: Promise<void> = Promise.resolve();
 	private pointerCleanup: (() => void) | null = null;
-	private activeCardEl: HTMLElement | null = null;
-	private nextCardEl: HTMLElement | null = null;
-	private markdownRenderChild: Component | null = null;
-	private selfWriteCount = 0;
-	private suppressAutoRefreshUntil = 0;
+	private refreshRequest = 0;
+	private queueRevision = 0;
+	private reloadPending = false;
+	private closed = false;
 	private autoRefreshTimer: number | null = null;
 	private isPointerDragging = false;
 	private lastPatternWarningKey = "";
+
+	// Persistent shell references (never nuked on every swipe)
+	private shellEl: HTMLElement | null = null;
+	private deckSelectEl: HTMLSelectElement | null = null;
+	private deckSelectSignature = "";
+	private progressPillEl: HTMLElement | null = null;
+	private sessionPillEl: HTMLElement | null = null;
+	private sortGroupEl: HTMLElement | null = null;
+	private sortGroupSignature = "";
+	private openNoteBtnEl: HTMLButtonElement | null = null;
+	private progressTrackEl: HTMLElement | null = null;
+	private progressFillEl: HTMLElement | null = null;
+	private patternBannerEl: HTMLElement | null = null;
+	private patternBannerSignature = "";
+	private stageEl: HTMLElement | null = null;
+	private stackEl: HTMLElement | null = null;
+	private actionBarEl: HTMLElement | null = null;
+	private actionBarSignature = "";
+	private undoBtnEl: HTMLButtonElement | null = null;
+	private skipBtnEl: HTMLButtonElement | null = null;
+	private announcerEl: HTMLElement | null = null;
+
+	// Mounted 3-card physical stack slots
+	private activeSlot: MountedCard | null = null;
+	private nextSlot: MountedCard | null = null;
+	private backSlot: MountedCard | null = null;
 
 	constructor(leaf: WorkspaceLeaf, plugin: SwipeTriagePlugin) {
 		super(leaf);
@@ -111,25 +186,31 @@ export class SwipeTriageView extends ItemView {
 	}
 
 	async onOpen(): Promise<void> {
+		this.closed = false;
+		this.ensureShell();
 		this.registerKeyboardShortcuts();
 		this.registerVaultWatchers();
 		await this.reloadDeck();
 	}
 
 	async onClose(): Promise<void> {
+		this.closed = true;
+		this.refreshRequest++;
 		if (this.autoRefreshTimer !== null) {
 			window.clearTimeout(this.autoRefreshTimer);
 			this.autoRefreshTimer = null;
 		}
 		this.cleanupPointerHandlers();
-		this.cleanupMarkdownChild();
+		this.unmountAllCards();
 		await this.writeQueue;
-		await this.commitPendingTrash();
+		await this.commitPendingTrash(this.undoStack);
 	}
 
-	private async commitPendingTrash(): Promise<void> {
+	private async commitPendingTrash(slots: UndoSlot[]): Promise<void> {
+		const entries = slots.map((slot) => slot.entry);
+		if (!entries.some((entry) => entry.kind === "swipe" && entry.pendingTrash)) return;
 		try {
-			await this.plugin.vaultService.commitPendingTrash(this.undoStack);
+			await this.plugin.vaultService.commitPendingTrash(entries);
 		} catch (err) {
 			console.error("Swipe Triage: failed to trash notes", err);
 			new Notice("Could not move some notes to trash. Check console for details.");
@@ -150,18 +231,10 @@ export class SwipeTriageView extends ItemView {
 			if (!folder || folder === "/") {
 				return !filePath.includes("/");
 			}
-			return filePath.startsWith(`${folder}/`);
+			return filePath === folder || filePath.startsWith(`${folder}/`) || folder.startsWith(`${filePath}/`);
 		};
 
 		const scheduleRefresh = (file: TAbstractFile, oldPath?: string) => {
-			// Ignore the echo of this view's own writes; external changes that land
-			// mid-swipe are kept and retried by reloadDeck once the swipe settles.
-			if (
-				this.selfWriteCount > 0 ||
-				Date.now() < this.suppressAutoRefreshUntil
-			) {
-				return;
-			}
 			if (!isRelevantPath(file.path) && !(oldPath && isRelevantPath(oldPath))) {
 				return;
 			}
@@ -181,27 +254,27 @@ export class SwipeTriageView extends ItemView {
 
 	/** Debounced background rescan; `reloadDeck` re-queues it while a swipe is landing. */
 	private queueAutoRefresh(): void {
+		if (this.closed) return;
 		if (this.autoRefreshTimer !== null) {
 			window.clearTimeout(this.autoRefreshTimer);
 		}
 		this.autoRefreshTimer = window.setTimeout(() => {
 			this.autoRefreshTimer = null;
-			void this.reloadDeck(true);
+			void this.reloadDeck(!this.reloadPending);
 		}, 500);
 	}
 
 	private isMidSwipe(): boolean {
-		return (
-			this.isAnimating || this.isPointerDragging || this.selfWriteCount > 0
-		);
+		return this.isAnimating || this.isPointerDragging;
 	}
 
-	/** Everything `render()` draws from, with the queue in canonical order. */
+	/** Everything the deck view draws from, with the queue in canonical order. */
 	private renderSignature(queue: TriageCard[]): string {
 		return JSON.stringify([
 			this.decks,
 			this.activeDeck?.id,
 			this.folderExists,
+			this.patternErrors,
 			this.zeroCardFiles.map((f) => f.path),
 			sortCards(queue, this.sortMode),
 		]);
@@ -211,25 +284,24 @@ export class SwipeTriageView extends ItemView {
 		return this.activeDeck;
 	}
 
+	private announce(message: string): void {
+		if (!this.announcerEl) return;
+		// Clear then set on next frame so identical consecutive messages are still spoken
+		this.announcerEl.setText("");
+		window.requestAnimationFrame(() => {
+			this.announcerEl?.setText(message);
+		});
+	}
+
 	private registerKeyboardShortcuts(): void {
 		if (!this.scope) {
 			this.scope = new Scope(this.app.scope);
 		}
 
-		this.scope.register(["Mod"], "z", (evt) => {
-			if (evt.repeat || isEditableTarget(evt.target)) {
-				return;
-			}
-			void this.undoLastAction();
-			return false;
-		});
-
-		this.scope.register([], null, (evt) => {
+		const handler = this.scope.register(null, null, (evt) => {
 			if (
-				evt.repeat ||
-				evt.ctrlKey ||
-				evt.metaKey ||
-				evt.altKey ||
+				evt.defaultPrevented ||
+				evt.isComposing ||
 				isEditableTarget(evt.target)
 			) {
 				return;
@@ -237,6 +309,20 @@ export class SwipeTriageView extends ItemView {
 
 			const key = evt.key;
 			const lower = key.length === 1 ? key.toLowerCase() : key;
+
+			if (evt.ctrlKey || evt.metaKey || evt.altKey) {
+				const mod = Platform.isMacOS ? evt.metaKey && !evt.ctrlKey : evt.ctrlKey && !evt.metaKey;
+				if (!mod || evt.altKey || evt.shiftKey || lower !== "z") return;
+				if (!evt.repeat && this.undoStack.length > 0) void this.undoLastAction();
+				return this.undoStack.length > 0 ? false : undefined;
+			}
+			if (key === " " || evt.code === "Space") {
+				const target = evt.target as Element | null;
+				if (target?.closest?.("button, summary, a[href], [role=button]")) return;
+				if (!evt.repeat) this.skipCurrentCard();
+				return false;
+			}
+			if (evt.repeat || (evt.shiftKey && key !== "?")) return;
 
 			if (key === "ArrowLeft" || lower === "a") {
 				void this.triggerSwipe("left");
@@ -254,106 +340,137 @@ export class SwipeTriageView extends ItemView {
 				void this.triggerSwipe("up");
 				return false;
 			}
-			if (key === " " || evt.code === "Space") {
-				this.skipCurrentCard();
+			if (lower === "z") {
+				void this.undoLastAction();
 				return false;
 			}
 			if (lower === "o") {
 				void this.openCurrentSourceNote();
 				return false;
 			}
+			if (lower === "v") {
+				this.openCurrentExternalLink();
+				return false;
+			}
+			if (lower === "e") {
+				this.toggleActiveCardSteps();
+				return false;
+			}
+			if (lower === "r") {
+				void this.reloadDeck();
+				return false;
+			}
+			if (key === "?") {
+				new KeyboardShortcutsModal(this.app, this.activeDeck).open();
+				return false;
+			}
 		});
+		const scope = this.scope;
+		this.register(() => scope.unregister(handler));
 	}
 
 	async selectDeckById(deckId: string): Promise<void> {
 		this.plugin.settings.activeDeckId = deckId;
+		const reload = this.reloadDeck();
 		await this.plugin.saveSettings();
-		await this.writeQueue;
-		await this.commitPendingTrash();
-		this.undoStack = [];
-		this.sessionStats = { left: 0, down: 0, right: 0, up: 0 };
-		await this.reloadDeck();
+		await reload;
 	}
 
 	async reloadDeck(silent = false): Promise<void> {
+		if (this.closed) return;
+		const request = ++this.refreshRequest;
+		if (this.isMidSwipe()) {
+			this.reloadPending ||= !silent;
+			this.queueAutoRefresh();
+			return;
+		}
+
+		silent = silent && !this.reloadPending && !this.isLoading;
+		this.reloadPending = false;
 		if (!silent) {
 			this.isLoading = true;
-			this.render();
+			this.syncView();
 		}
 
 		let skipRender = false;
+		const isCurrent = () => !this.closed && request === this.refreshRequest;
+		const revision = this.queueRevision;
+		const deferStaleScan = () => {
+			if (!this.isMidSwipe() && revision === this.queueRevision) return false;
+			skipRender = true;
+			this.reloadPending ||= !silent;
+			this.queueAutoRefresh();
+			return true;
+		};
+
 		try {
 			await this.writeQueue;
+			if (!isCurrent() || deferStaleScan()) return;
 			const before = silent ? this.renderSignature(this.queue) : null;
 			const decks = this.plugin.vaultService.getAllDecks(this.plugin.settings);
 			const targetId = this.plugin.settings.activeDeckId;
-			const activeDeck =
-				decks.find((d) => d.id === targetId) ?? decks[0] ?? null;
-			const scan = activeDeck
-				? await this.plugin.vaultService.scanDeck(activeDeck)
-				: null;
+			const activeDeck = decks.find((d) => d.id === targetId) ?? decks[0] ?? null;
+			const scan = activeDeck ? await this.plugin.vaultService.scanDeck(activeDeck) : null;
+			if (!isCurrent() || deferStaleScan()) return;
 
-			if (silent && this.isMidSwipe()) {
-				// The scan predates a swipe that is still landing: applying it would
-				// resurrect that card or redraw the deck under the user's finger.
-				skipRender = true;
-				this.queueAutoRefresh();
-				return;
+			if (activeDeck?.id !== this.activeDeck?.id || activeDeck?.defaultSort !== this.activeDeck?.defaultSort) {
+				this.sortMode = activeDeck?.defaultSort ?? "newest";
 			}
-
-			if (activeDeck && activeDeck.id !== this.activeDeck?.id) {
-				this.sortMode = activeDeck.defaultSort;
+			if (activeDeck?.id !== this.activeDeck?.id) {
 				this.lastPatternWarningKey = "";
+				this.writeQueue = this.commitPendingTrash(this.undoStack);
+				this.undoStack = [];
+				this.sessionStats = { left: 0, down: 0, right: 0, up: 0 };
 			}
 			this.decks = decks;
 			this.activeDeck = activeDeck;
+			this.folderExists = scan?.folderExists ?? false;
+			this.zeroCardFiles = scan?.zeroCardFiles ?? [];
+			this.patternErrors = scan?.patternErrors ?? [];
+			const nextQueue = sortCards(scan?.pendingCards ?? [], this.sortMode);
 
-			if (!activeDeck || !scan) {
-				this.queue = [];
-				this.zeroCardFiles = [];
-				this.folderExists = false;
-				return;
-			}
-
-			this.folderExists = scan.folderExists;
-			this.zeroCardFiles = scan.zeroCardFiles;
-			const nextQueue = sortCards(scan.pendingCards, this.sortMode);
-
-			// A background rescan that found nothing new keeps the current queue and
-			// DOM, so the reader's scroll position and skip order survive it.
-			skipRender =
-				before !== null && before === this.renderSignature(nextQueue);
-			if (!skipRender) {
+			// A no-op background scan preserves scroll position, focus, and skip order.
+			skipRender = before !== null && before === this.renderSignature(nextQueue);
+			if (skipRender) {
+				// Refresh each card's file identity, keeping the existing skip order and DOM.
+				const scannedById = new Map(nextQueue.map((card) => [card.id, card]));
+				this.queue = this.queue.map((card) => scannedById.get(card.id) ?? card);
+			} else {
 				this.queue = nextQueue;
 			}
 
-			if (scan.patternErrors.length > 0) {
-				const warningKey = `${activeDeck.id}:${scan.patternErrors.join("|")}`;
+			if (this.patternErrors.length > 0) {
+				const warningKey = `${activeDeck?.id}:${this.patternErrors.join("|")}`;
 				if (warningKey !== this.lastPatternWarningKey) {
 					this.lastPatternWarningKey = warningKey;
-					new Notice(`Swipe Triage: ${scan.patternErrors[0]}`, 6000);
+					new Notice(`Swipe Triage: ${this.patternErrors[0]}`, 6000);
 				}
 			}
 		} catch (err) {
+			if (!isCurrent() || deferStaleScan()) return;
 			console.error("Swipe Triage: failed to scan deck", err);
-			if (!silent) {
-				new Notice("Could not scan deck folder. Check console for details.");
-			}
-			this.queue = [];
-			this.zeroCardFiles = [];
+			if (!silent) new Notice("Could not scan deck folder. Check console for details.");
+			skipRender = silent;
 		} finally {
-			this.isLoading = false;
-			if (!skipRender) {
-				this.render();
+			if (isCurrent()) {
+				this.isLoading = false;
+				if (!skipRender) this.syncView();
 			}
 		}
 	}
 
 	private setSortMode(mode: SortMode): void {
-		if (this.sortMode === mode) return;
+		if (this.isLoading || this.isMidSwipe() || this.sortMode === mode) return;
+		this.queueRevision++;
 		this.sortMode = mode;
 		this.queue = sortCards(this.queue, this.sortMode);
-		this.render();
+		this.syncView();
+	}
+
+	private getAvailableSortModes(): SortMode[] {
+		return this.sortMode === "score" || this.hasScoredCards()
+			? ["newest", "oldest", "score"]
+			: ["newest", "oldest"];
 	}
 
 	private getSessionTotalTriaged(): number {
@@ -367,8 +484,9 @@ export class SwipeTriageView extends ItemView {
 
 	private async triggerSwipe(direction: SwipeDirection): Promise<void> {
 		if (
+			this.closed ||
 			this.isLoading ||
-			this.isAnimating ||
+			this.isMidSwipe() ||
 			!this.activeDeck ||
 			this.queue.length === 0
 		) {
@@ -379,54 +497,84 @@ export class SwipeTriageView extends ItemView {
 		const card = this.queue[0];
 		const dirConfig = deck.directions[direction];
 		this.isAnimating = true;
+		this.cleanupPointerHandlers();
 
-		if (this.activeCardEl) {
-			this.activeCardEl.removeClass("is-dragging");
-			this.activeCardEl.addClass("is-exiting");
-			this.activeCardEl.addClass(`is-exiting--${direction}`);
-			this.activeCardEl.dataset.swipeDir = direction;
-			this.activeCardEl.dataset.swipeColor = dirConfig.color;
-			this.activeCardEl.setCssProps({
+		if (this.actionBarEl) {
+			this.actionBarEl.dataset.activeDir = direction;
+			this.actionBarEl.setCssProps({ "--st-drag-progress": "1" });
+		}
+
+		const reduced = prefersReducedMotion();
+		const exitingSlot = this.activeSlot;
+
+		if (exitingSlot) {
+			exitingSlot.el.removeClass("is-dragging");
+			exitingSlot.el.addClass("is-exiting");
+			exitingSlot.el.addClass(`is-exiting--${direction}`);
+			exitingSlot.el.dataset.swipeDir = direction;
+			exitingSlot.el.dataset.swipeColor = dirConfig.color;
+			exitingSlot.el.dataset.thresholdMet = "true";
+			exitingSlot.el.setCssProps({
 				"--st-swipe-progress": "1",
 				transform: "",
 			});
 
-			if (this.nextCardEl) {
-				this.nextCardEl.setCssProps({ transform: "", opacity: "" });
-				this.nextCardEl.addClass("is-promoting");
+			if (this.nextSlot) {
+				this.nextSlot.el.setCssProps({ transform: "", opacity: "" });
+				this.nextSlot.el.addClass("is-promoting");
+			}
+			if (this.backSlot) {
+				this.backSlot.el.setCssProps({ transform: "", opacity: "" });
+				this.backSlot.el.addClass("is-promoting-back");
 			}
 
-			await new Promise((resolve) => window.setTimeout(resolve, 210));
+			if (!reduced) {
+				await new Promise((resolve) => window.setTimeout(resolve, 210));
+			}
 		}
 
-		// By identity, not position: a background refresh may have reordered the queue mid-animation
+		if (this.closed) return;
+		if (this.actionBarEl) {
+			delete this.actionBarEl.dataset.activeDir;
+			this.actionBarEl.setCssProps({ "--st-drag-progress": "" });
+		}
+
+		this.queueRevision++;
 		this.queue = this.queue.filter((c) => c.id !== card.id);
 		this.sessionStats[direction]++;
 
-		const pendingUndo: UndoEntry = {
-			kind: "swipe",
-			deck,
-			direction,
-			directionConfig: dirConfig,
-			card,
-			previousVerdict: card.verdict,
-			hadPreviousVerdictProp: true,
-			movedToPath: null,
-			appendedSinkNotePath: null,
-			appendedSinkHeading: null,
-			appendedSinkLine: null,
-			createdSinkSection: false,
-			changedFileStatus: false,
-			hadPreviousFileStatus: false,
-			previousFileStatus: null,
-			trashed: false,
+		const undoSlot: UndoSlot = {
+			id: this.nextUndoSlotId++,
+			entry: {
+				kind: "swipe",
+				deck,
+				direction,
+				directionConfig: dirConfig,
+				card,
+				previousVerdict: card.verdict,
+				hadPreviousVerdictProp: true,
+				movedToPath: null,
+				appendedSinkNotePath: null,
+				appendedSinkHeading: null,
+				appendedSinkLine: null,
+				createdSinkSection: false,
+				trashed: false,
+			},
 		};
-		this.undoStack.push(pendingUndo);
+		this.undoStack.push(undoSlot);
 
 		this.isAnimating = false;
-		this.render();
+		const focused = this.stageEl?.doc.activeElement;
+		const restoreFocus = focused && (exitingSlot?.el.contains(focused) ||
+			(this.queue.length === 0 && this.actionBarEl?.contains(focused)));
+		this.promoteAfterSwipe(exitingSlot);
+		this.syncToolbar();
+		this.syncActionBar();
+		if (restoreFocus) this.focusCardOrToolbar();
+		this.announce(
+			`${dirConfig.label}: ${card.title}. ${this.queue.length} remaining.`
+		);
 
-		this.selfWriteCount++;
 		this.writeQueue = this.writeQueue
 			.then(async () => {
 				const completedUndo = await this.plugin.vaultService.applySwipe(
@@ -434,13 +582,10 @@ export class SwipeTriageView extends ItemView {
 					card,
 					direction
 				);
-				const idx = this.undoStack.indexOf(pendingUndo);
-				if (idx !== -1) {
-					this.undoStack[idx] = completedUndo;
-				}
+				undoSlot.entry = completedUndo;
 			})
 			.catch((err) => {
-				const idx = this.undoStack.indexOf(pendingUndo);
+				const idx = this.undoStack.indexOf(undoSlot);
 				if (idx !== -1) {
 					this.undoStack.splice(idx, 1);
 				}
@@ -449,6 +594,8 @@ export class SwipeTriageView extends ItemView {
 					this.sessionStats[direction] - 1
 				);
 
+				this.queueRevision++;
+				if (this.closed) return;
 				if (err instanceof StaleDeckError) {
 					new Notice(
 						`"${card.title}" changed or was removed externally. Refreshing deck.`
@@ -458,18 +605,62 @@ export class SwipeTriageView extends ItemView {
 				}
 
 				console.error("Swipe Triage: failed to apply swipe", err);
-				new Notice(`Failed to update "${card.title}". Restoring card.`);
-				this.queue.unshift(card);
-				this.render();
-			})
-			.finally(() => {
-				this.selfWriteCount = Math.max(0, this.selfWriteCount - 1);
-				this.suppressAutoRefreshUntil = Date.now() + 700;
+				const detail =
+					err instanceof Error && err.message
+						? ` (${err.message})`
+						: "";
+				new Notice(`Failed to update "${card.title}"${detail}. Restoring card.`);
+				if (this.isLoading || this.isMidSwipe()) {
+					this.queue.push(card);
+					this.queueAutoRefresh();
+				} else {
+					this.queue.unshift(card);
+					this.syncView();
+				}
 			});
 	}
 
+	/**
+	 * Promotes the already-rendered next card directly into the active slot
+	 * without rebuilding the toolbar, action bar, or re-rendering Markdown.
+	 */
+	private promoteAfterSwipe(exitingSlot: MountedCard | null): void {
+		if (exitingSlot) {
+			this.destroyMountedCard(exitingSlot);
+			if (this.activeSlot === exitingSlot) {
+				this.activeSlot = null;
+			}
+		}
+
+		if (!this.activeDeck || this.queue.length === 0 || !this.stackEl) {
+			this.syncStage();
+			return;
+		}
+
+		const nextTop = this.queue[0];
+		if (this.nextSlot && this.nextSlot.card.id === nextTop.id) {
+			const promoted = this.nextSlot;
+			this.nextSlot = null;
+
+			promoted.el.removeClass("st-card--next");
+			promoted.el.removeClass("is-promoting");
+			promoted.el.addClass("st-card--active");
+			promoted.el.removeAttribute("inert");
+			promoted.el.setCssProps({ transform: "", opacity: "" });
+			this.activeSlot = promoted;
+			this.attachPointerHandlers(promoted.el, this.activeDeck);
+
+			this.backSlot?.el.removeClass("is-promoting-back");
+			this.syncPreviewCards(this.activeDeck);
+			return;
+		}
+
+		// Fallback if queue order changed concurrently
+		this.syncStage();
+	}
+
 	private skipCurrentCard(): void {
-		if (this.isLoading || this.isAnimating || this.queue.length === 0) {
+		if (this.isLoading || this.isMidSwipe() || this.queue.length === 0) {
 			return;
 		}
 		if (this.queue.length === 1) {
@@ -478,59 +669,72 @@ export class SwipeTriageView extends ItemView {
 		}
 		const card = this.queue.shift();
 		if (!card) return;
+		this.queueRevision++;
 		this.queue.push(card);
-		this.undoStack.push({ kind: "skip", card });
-		this.render();
+		this.undoStack.push({
+			id: this.nextUndoSlotId++,
+			entry: { kind: "skip", card },
+		});
+		this.syncView();
+		this.announce(`Skipped ${card.title}.`);
 	}
 
 	private async undoLastAction(): Promise<void> {
-		if (this.isLoading || this.isAnimating || this.undoStack.length === 0) {
+		if (this.isLoading || this.isMidSwipe() || this.undoStack.length === 0) {
 			return;
 		}
 		this.isAnimating = true;
+		const intendedSlotId = this.undoStack[this.undoStack.length - 1].id;
+		let enterFromDirection: SwipeDirection | undefined;
 
 		try {
 			await this.writeQueue;
-			const entry = this.undoStack.pop();
-			if (!entry) return;
+			// If the pending write failed, `.catch()` already popped and restored it — don't pop an older swipe!
+			const topSlot = this.undoStack[this.undoStack.length - 1];
+			if (this.closed || !topSlot || topSlot.id !== intendedSlotId) {
+				return;
+			}
+			this.queueRevision++;
+			const entry = topSlot.entry;
 
 			if (entry.kind === "skip") {
 				const idx = this.queue.findIndex((c) => c.id === entry.card.id);
-				if (idx !== -1) {
-					this.queue.splice(idx, 1);
-				}
-				this.queue.unshift(entry.card);
+				this.undoStack.pop();
+				if (idx === -1) return;
+				const [card] = this.queue.splice(idx, 1);
+				this.queue.unshift(card);
 				new Notice("Restored skipped item.");
+				this.announce(`Restored skipped item: ${entry.card.title}.`);
 				return;
 			}
 
 			if (entry.trashed) {
+				this.undoStack.pop();
 				new Notice(
 					`"${entry.card.title}" was moved to trash. Restore it manually from your trash folder.`
 				);
 				return;
 			}
 
-			this.selfWriteCount++;
-			try {
-				await this.plugin.vaultService.undoSwipe(entry);
-			} finally {
-				this.selfWriteCount = Math.max(0, this.selfWriteCount - 1);
-				this.suppressAutoRefreshUntil = Date.now() + 700;
-			}
+			const wasMoved = Boolean(entry.movedToPath);
+			await this.plugin.vaultService.undoSwipe(entry);
+			this.undoStack.pop();
 			this.sessionStats[entry.direction] = Math.max(
 				0,
 				this.sessionStats[entry.direction] - 1
 			);
-			this.queue.unshift(entry.card);
+			this.queue = [entry.card, ...this.queue.filter((c) => c.id !== entry.card.id)];
+			enterFromDirection = entry.direction;
 
 			const extras: string[] = [];
-			if (entry.movedToPath) extras.push("moved back");
+			if (wasMoved) extras.push("moved back");
 			if (entry.appendedSinkLine) extras.push("removed from saved note");
 			const suffix = extras.length > 0 ? ` (${extras.join(", ")})` : "";
 			new Notice(`Undid "${entry.directionConfig.label}"${suffix}.`);
+			this.announce(`Undid ${entry.directionConfig.label}: ${entry.card.title}.`);
 		} catch (err) {
 			if (err instanceof StaleDeckError) {
+				this.undoStack.pop();
 				new Notice(
 					"Could not undo because the source note or card changed externally. Refreshing deck."
 				);
@@ -541,7 +745,7 @@ export class SwipeTriageView extends ItemView {
 			new Notice("Failed to undo last action. Check console for details.");
 		} finally {
 			this.isAnimating = false;
-			this.render();
+			this.syncView(enterFromDirection);
 		}
 	}
 
@@ -560,12 +764,29 @@ export class SwipeTriageView extends ItemView {
 		}
 	}
 
+	private openCurrentExternalLink(): void {
+		const url = this.queue[0]?.sourceUrl;
+		if (!url) {
+			new Notice("This card has no external source link.");
+			return;
+		}
+		window.open(url, "_blank", "noopener,noreferrer");
+	}
+
+	private toggleActiveCardSteps(): void {
+		const details =
+			this.activeSlot?.el.querySelector<HTMLDetailsElement>(".st-how-details");
+		if (details) {
+			details.open = !details.open;
+		}
+	}
+
 	private openCreateFolderModal(): void {
 		new CreateTriageFolderModal(
 			this.app,
 			this.plugin.vaultService,
 			(deck) => {
-				void this.selectDeckById(deck.id);
+				void this.plugin.selectScaffoldedDeck(deck).then(() => this.reloadDeck());
 			}
 		).open();
 	}
@@ -590,7 +811,6 @@ export class SwipeTriageView extends ItemView {
 	}
 
 	private cleanupPointerHandlers(): void {
-		// The card being dragged is about to be replaced, so its pointerup will never arrive
 		this.isPointerDragging = false;
 		if (this.pointerCleanup) {
 			this.pointerCleanup();
@@ -598,140 +818,443 @@ export class SwipeTriageView extends ItemView {
 		}
 	}
 
-	private cleanupMarkdownChild(): void {
-		if (this.markdownRenderChild) {
-			this.removeChild(this.markdownRenderChild);
-			this.markdownRenderChild = null;
-		}
+	private destroyMountedCard(slot: MountedCard): void {
+		slot.component.disposed = true;
+		slot.scrollCleanup();
+		this.removeChild(slot.component);
+		slot.el.remove();
 	}
 
-	private render(): void {
-		this.cleanupPointerHandlers();
-		this.cleanupMarkdownChild();
-		this.activeCardEl = null;
-		this.nextCardEl = null;
+	private unmountAllCards(): void {
+		if (this.activeSlot) {
+			this.destroyMountedCard(this.activeSlot);
+			this.activeSlot = null;
+		}
+		if (this.nextSlot) {
+			this.destroyMountedCard(this.nextSlot);
+			this.nextSlot = null;
+		}
+		if (this.backSlot) {
+			this.destroyMountedCard(this.backSlot);
+			this.backSlot = null;
+		}
+		this.stackEl = null;
+	}
+
+	/** Mounts the persistent view chrome once so swipes never nuke toolbar or focus. */
+	private ensureShell(): void {
+		if (this.shellEl) return;
 
 		const container = this.contentEl;
 		container.empty();
 		container.addClass("st-view-root");
 
 		const shell = container.createDiv({ cls: "st-shell" });
-		this.renderToolbar(shell);
+		this.shellEl = shell;
 
-		const stage = shell.createDiv({ cls: "st-stage" });
-
-		if (this.isLoading) {
-			const loadingEl = stage.createDiv({ cls: "st-empty-state" });
-			loadingEl.createDiv({
-				cls: "st-empty-title",
-				text: "Loading triage deck...",
-			});
-			return;
-		}
-
-		if (!this.activeDeck || !this.folderExists) {
-			this.renderSetupEmptyState(stage);
-			return;
-		}
-
-		if (this.queue.length === 0) {
-			this.renderCaughtUpState(stage);
-			return;
-		}
-
-		this.renderDeck(stage);
-		this.renderActionBar(shell, this.activeDeck);
-	}
-
-	private renderToolbar(parent: HTMLElement): void {
-		const bar = parent.createDiv({ cls: "st-toolbar" });
-
-		// Left: deck selector + progress badge
+		// Top toolbar
+		const bar = shell.createDiv({ cls: "st-toolbar" });
 		const leftGroup = bar.createDiv({ cls: "st-toolbar-left" });
 
-		if (this.decks.length > 0) {
-			const select = leftGroup.createEl("select", {
-				cls: "st-deck-select dropdown",
-				attr: { "aria-label": "Active triage deck" },
-			});
-			for (const deck of this.decks) {
-				const opt = select.createEl("option", {
-					value: deck.id,
-					text: deck.name,
-				});
-				if (this.activeDeck && deck.id === this.activeDeck.id) {
-					opt.selected = true;
-				}
-			}
-			select.addEventListener("change", () => {
-				void this.selectDeckById(select.value);
-			});
-		}
+		const select = leftGroup.createEl("select", {
+			cls: "st-deck-select dropdown st-hidden",
+			attr: { "aria-label": "Active triage deck" },
+		});
+		select.addEventListener("change", () => {
+			void this.selectDeckById(select.value);
+		});
+		this.deckSelectEl = select;
 
-		const pendingCount = this.queue.length;
-		const triaged = this.getSessionTotalTriaged();
-		if (this.activeDeck) {
-			leftGroup.createSpan({
-				cls: "st-progress-pill",
-				text: `${pendingCount} left`,
-			});
-		}
-		if (triaged > 0) {
-			leftGroup.createSpan({
-				cls: "st-session-pill",
-				text: `${triaged} done`,
-			});
-		}
+		this.progressPillEl = leftGroup.createSpan({
+			cls: "st-progress-pill st-hidden",
+		});
+		this.sessionPillEl = leftGroup.createSpan({
+			cls: "st-session-pill st-hidden",
+		});
 
 		const rightGroup = bar.createDiv({ cls: "st-toolbar-right" });
-
-		if (this.hasScoredCards()) {
-			// Hidden in the compact layout, where the More menu carries the same choice
-			const sortGroup = rightGroup.createDiv({
-				cls: "st-sort-toggle",
-				attr: { role: "group", "aria-label": "Sort items" },
-			});
-			for (const [mode, text] of SORT_MODES) {
-				const active = this.sortMode === mode;
-				const btn = sortGroup.createEl("button", {
-					cls: `st-sort-btn${active ? " is-active" : ""}`,
-					text,
-					attr: { "aria-pressed": String(active) },
-				});
-				btn.addEventListener("click", () => this.setSortMode(mode));
-			}
-		}
+		this.sortGroupEl = rightGroup.createDiv({
+			cls: "st-sort-toggle st-hidden",
+			attr: { role: "group", "aria-label": "Sort items" },
+		});
 
 		const openNoteBtn = rightGroup.createEl("button", {
 			cls: "st-icon-btn",
 			attr: { "aria-label": "Open source note (O)" },
 		});
 		setIcon(openNoteBtn, "file-text");
-		openNoteBtn.disabled = this.queue.length === 0;
 		openNoteBtn.addEventListener("click", () => void this.openCurrentSourceNote());
+		this.openNoteBtnEl = openNoteBtn;
 
 		const moreBtn = rightGroup.createEl("button", {
-			cls: "st-icon-btn",
+			cls: "st-icon-btn st-more-btn",
 			attr: { "aria-label": "More actions", "aria-haspopup": "menu" },
 		});
 		setIcon(moreBtn, "more-horizontal");
 		moreBtn.addEventListener("click", () => this.openMoreMenu(moreBtn));
 
+		this.progressTrackEl = bar.createDiv({
+			cls: "st-progress st-hidden",
+			attr: {
+				role: "progressbar",
+				"aria-label": "Session progress",
+				"aria-valuemin": "0",
+			},
+		});
+		this.progressFillEl = this.progressTrackEl.createDiv({
+			cls: "st-progress-fill",
+		});
+
+		// Inline pattern error banner (visible only when a deck has invalid regex)
+		this.patternBannerEl = shell.createDiv({
+			cls: "st-pattern-banner st-hidden",
+			attr: { role: "alert" },
+		});
+
+		// Stage
+		this.stageEl = shell.createDiv({ cls: "st-stage" });
+
+		// Action bar (hidden when caught up / empty / loading)
+		this.actionBarEl = shell.createDiv({ cls: "st-action-bar st-hidden" });
+
+		// Live region for screen readers
+		this.announcerEl = shell.createDiv({
+			cls: "st-sr-only",
+			attr: { "aria-live": "polite", "aria-atomic": "true" },
+		});
+	}
+
+	private syncView(enterFromDirection?: SwipeDirection): void {
+		if (this.closed) return;
+		this.ensureShell();
+		this.syncToolbar();
+		this.syncPatternBanner();
+		const focused = this.stageEl?.doc.activeElement;
+		const restoreFocus = focused &&
+			(this.stageEl?.contains(focused) || this.actionBarEl?.contains(focused));
+		this.syncStage(enterFromDirection);
+		this.syncActionBar();
+		if (restoreFocus && (!focused.isConnected || focused.closest(".st-hidden"))) this.focusCardOrToolbar();
+	}
+
+	private syncToolbar(): void {
+		if (
+			!this.deckSelectEl ||
+			!this.progressPillEl ||
+			!this.sessionPillEl ||
+			!this.sortGroupEl ||
+			!this.openNoteBtnEl ||
+			!this.progressTrackEl ||
+			!this.progressFillEl
+		) {
+			return;
+		}
+
+		// Sync deck selector only when deck list changes
+		const selectSig = JSON.stringify([
+			this.decks.map((d) => [d.id, d.name]),
+			this.activeDeck?.id ?? null,
+		]);
+		if (selectSig !== this.deckSelectSignature) {
+			this.deckSelectSignature = selectSig;
+			this.deckSelectEl.empty();
+			if (this.decks.length > 0) {
+				this.deckSelectEl.removeClass("st-hidden");
+				for (const deck of this.decks) {
+					const opt = this.deckSelectEl.createEl("option", {
+						value: deck.id,
+						text: deck.name,
+					});
+					if (this.activeDeck && deck.id === this.activeDeck.id) {
+						opt.selected = true;
+					}
+				}
+			} else {
+				this.deckSelectEl.addClass("st-hidden");
+			}
+		}
+
+		const pendingCount = this.queue.length;
+		const triaged = this.getSessionTotalTriaged();
+
+		if (this.activeDeck && this.folderExists) {
+			this.progressPillEl.removeClass("st-hidden");
+			this.progressPillEl.setText(`${pendingCount} left`);
+		} else {
+			this.progressPillEl.addClass("st-hidden");
+		}
+
+		if (triaged > 0) {
+			this.sessionPillEl.removeClass("st-hidden");
+			this.sessionPillEl.setText(`${triaged} done`);
+		} else {
+			this.sessionPillEl.addClass("st-hidden");
+		}
+
+		// Sort toggle (show when there are at least 2 cards to sort)
+		const sortModes = this.getAvailableSortModes();
+		const showSort = this.queue.length > 1;
+		const sortSig = JSON.stringify([showSort, sortModes]);
+		if (sortSig !== this.sortGroupSignature) {
+			this.sortGroupSignature = sortSig;
+			this.sortGroupEl.empty();
+			if (showSort) {
+				this.sortGroupEl.removeClass("st-hidden");
+				for (const mode of sortModes) {
+					const btn = this.sortGroupEl.createEl("button", {
+						cls: "st-sort-btn",
+						text: SORT_LABELS[mode],
+						attr: { "data-sort": mode },
+					});
+					btn.addEventListener("click", () => this.setSortMode(mode));
+				}
+			} else {
+				this.sortGroupEl.addClass("st-hidden");
+			}
+		}
+
+		this.sortGroupEl.querySelectorAll<HTMLButtonElement>("button[data-sort]").forEach((btn) => {
+			const active = btn.dataset.sort === this.sortMode;
+			btn.toggleClass("is-active", active);
+			btn.setAttribute("aria-pressed", String(active));
+		});
+		this.openNoteBtnEl.disabled = this.queue.length === 0 || this.isLoading;
+
 		const total = triaged + pendingCount;
-		if (this.activeDeck && total > 0) {
-			const track = bar.createDiv({
-				cls: "st-progress",
-				attr: {
-					role: "progressbar",
-					"aria-label": "Session progress",
-					"aria-valuemin": "0",
-					"aria-valuemax": String(total),
-					"aria-valuenow": String(triaged),
-				},
-			});
-			track.createDiv({ cls: "st-progress-fill" }).setCssProps({
+		if (this.activeDeck && this.folderExists && total > 0) {
+			this.progressTrackEl.removeClass("st-hidden");
+			this.progressTrackEl.setAttribute("aria-valuemax", String(total));
+			this.progressTrackEl.setAttribute("aria-valuenow", String(triaged));
+			this.progressFillEl.setCssProps({
 				"--st-progress": `${((triaged / total) * 100).toFixed(1)}%`,
 			});
+		} else {
+			this.progressTrackEl.addClass("st-hidden");
+		}
+	}
+
+	private syncPatternBanner(): void {
+		if (!this.patternBannerEl) return;
+		const signature = JSON.stringify([this.patternErrors[0], this.activeDeck?.deckFilePath]);
+		if (signature === this.patternBannerSignature) return;
+		this.patternBannerSignature = signature;
+		this.patternBannerEl.empty();
+		if (this.patternErrors.length === 0) {
+			this.patternBannerEl.addClass("st-hidden");
+			return;
+		}
+		this.patternBannerEl.removeClass("st-hidden");
+		const icon = this.patternBannerEl.createSpan({
+			cls: "st-pattern-banner-icon",
+		});
+		setIcon(icon, "alert-triangle");
+		this.patternBannerEl.createSpan({
+			cls: "st-pattern-banner-text",
+			text: this.patternErrors[0],
+		});
+		const deckFilePath = this.activeDeck?.deckFilePath;
+		if (deckFilePath) {
+			const fixBtn = this.patternBannerEl.createEl("button", {
+				cls: "st-pattern-banner-btn",
+				text: "Edit _deck.md",
+			});
+			fixBtn.addEventListener("click", () => {
+				void this.plugin.vaultService
+					.openFileByPath(deckFilePath)
+					.catch(() => new Notice("Could not open _deck.md."));
+			});
+		}
+	}
+
+	private focusCardOrToolbar(): void {
+		if (this.activeSlot) this.activeSlot.el.focus({ preventScroll: true });
+		else this.shellEl?.querySelector<HTMLButtonElement>(".st-more-btn")?.focus();
+	}
+
+	private syncStage(enterFromDirection?: SwipeDirection): void {
+		if (!this.stageEl) return;
+		if (!enterFromDirection && !this.isLoading && this.folderExists && this.activeDeck && this.activeSlot && this.stackEl &&
+			this.sameMountedCard(this.activeSlot, this.queue[0], this.activeDeck)) {
+			this.syncPreviewCards(this.activeDeck);
+			return;
+		}
+		this.cleanupPointerHandlers();
+		this.unmountAllCards();
+		this.stageEl.empty();
+
+		if (this.isLoading) {
+			this.renderLoadingSkeleton(this.stageEl);
+			return;
+		}
+
+		if (!this.activeDeck || !this.folderExists) {
+			this.renderSetupEmptyState(this.stageEl);
+			return;
+		}
+
+		if (this.queue.length === 0) {
+			this.renderCaughtUpState(this.stageEl);
+			return;
+		}
+
+		this.renderDeck(this.stageEl, enterFromDirection);
+	}
+
+	private sameMountedCard(slot: MountedCard, card: TriageCard | undefined, deck: DeckConfig): boolean {
+		return card?.id === slot.card.id &&
+			JSON.stringify(card) === JSON.stringify(slot.card) &&
+			JSON.stringify(deck) === JSON.stringify(slot.deck);
+	}
+
+	private syncPreviewCards(deck: DeckConfig): void {
+		if (!this.stackEl || !this.activeSlot) return;
+
+		if (this.nextSlot && !this.sameMountedCard(this.nextSlot, this.queue[1], deck)) {
+			this.destroyMountedCard(this.nextSlot);
+			this.nextSlot = null;
+		}
+		if (this.backSlot && !this.sameMountedCard(this.backSlot, this.queue[2], deck)) {
+			this.destroyMountedCard(this.backSlot);
+			this.backSlot = null;
+		}
+		if (!this.nextSlot && this.queue[1]) {
+			this.nextSlot = this.mountCard(this.queue[1], deck, "next");
+			this.stackEl.insertBefore(this.nextSlot.el, this.activeSlot.el);
+		}
+		if (!this.backSlot && this.queue[2]) {
+			this.backSlot = this.mountCard(this.queue[2], deck, "back");
+			this.stackEl.insertBefore(this.backSlot.el, this.nextSlot?.el ?? this.activeSlot.el);
+		}
+	}
+
+	private syncActionBar(): void {
+		if (!this.actionBarEl) return;
+		const show =
+			!this.isLoading &&
+			Boolean(this.activeDeck) &&
+			this.folderExists &&
+			this.queue.length > 0;
+
+		if (!show || !this.activeDeck) {
+			this.actionBarEl.addClass("st-hidden");
+			return;
+		}
+
+		this.actionBarEl.removeClass("st-hidden");
+		const deck = this.activeDeck;
+		const barSig = JSON.stringify([deck.id, deck.mode, deck.directions]);
+
+		if (barSig !== this.actionBarSignature) {
+			this.actionBarSignature = barSig;
+			this.actionBarEl.empty();
+			this.undoBtnEl = null;
+			this.skipBtnEl = null;
+
+			const makeBtn = (opts: {
+				cls: string;
+				dir?: SwipeDirection;
+				color?: DirectionColor;
+				icon: string;
+				label: string;
+				arrow?: string;
+				hotkey: string;
+				onClick: () => void;
+			}) => {
+				const colorClass = opts.color ? ` st-color--${opts.color}` : "";
+				const btn = this.actionBarEl!.createEl("button", {
+					cls: `st-action-btn ${opts.cls}${colorClass}`,
+					attr: {
+						"aria-label": `${opts.label} (${[opts.arrow, opts.hotkey]
+							.filter(Boolean)
+							.join(" / ")})`,
+						...(opts.dir ? { "data-dir": opts.dir } : {}),
+					},
+				});
+				const iconWrap = btn.createSpan({ cls: "st-action-icon" });
+				setIcon(iconWrap, opts.icon);
+				btn.createSpan({ cls: "st-action-label", text: opts.label });
+				const hint = btn.createSpan({ cls: "st-action-hotkey" });
+				if (opts.arrow) {
+					hint.createSpan({ cls: "st-action-arrow", text: opts.arrow });
+				}
+				hint.createSpan({
+					cls: "st-action-key",
+					text: opts.arrow ? ` / ${opts.hotkey}` : opts.hotkey,
+				});
+				btn.addEventListener("click", opts.onClick);
+				return btn;
+			};
+
+			this.undoBtnEl = makeBtn({
+				cls: "st-action-btn--minor",
+				icon: "undo-2",
+				label: "Undo",
+				hotkey: Platform.isMacOS ? "⌘Z" : "Ctrl+Z",
+				onClick: () => void this.undoLastAction(),
+			});
+
+			const leftCfg = deck.directions.left;
+			makeBtn({
+				cls: "st-action-btn--dir",
+				dir: "left",
+				color: leftCfg.color,
+				icon: iconForDirection("left", leftCfg, deck.mode),
+				label: leftCfg.label,
+				arrow: DIRECTION_ARROW.left,
+				hotkey: DIRECTION_KEY.left,
+				onClick: () => void this.triggerSwipe("left"),
+			});
+
+			const downCfg = deck.directions.down;
+			makeBtn({
+				cls: "st-action-btn--dir",
+				dir: "down",
+				color: downCfg.color,
+				icon: iconForDirection("down", downCfg, deck.mode),
+				label: downCfg.label,
+				arrow: DIRECTION_ARROW.down,
+				hotkey: DIRECTION_KEY.down,
+				onClick: () => void this.triggerSwipe("down"),
+			});
+
+			this.skipBtnEl = makeBtn({
+				cls: "st-action-btn--minor",
+				icon: "skip-forward",
+				label: "Skip",
+				hotkey: "Space",
+				onClick: () => this.skipCurrentCard(),
+			});
+
+			const upCfg = deck.directions.up;
+			makeBtn({
+				cls: "st-action-btn--dir",
+				dir: "up",
+				color: upCfg.color,
+				icon: iconForDirection("up", upCfg, deck.mode),
+				label: upCfg.label,
+				arrow: DIRECTION_ARROW.up,
+				hotkey: DIRECTION_KEY.up,
+				onClick: () => void this.triggerSwipe("up"),
+			});
+
+			const rightCfg = deck.directions.right;
+			makeBtn({
+				cls: "st-action-btn--dir",
+				dir: "right",
+				color: rightCfg.color,
+				icon: iconForDirection("right", rightCfg, deck.mode),
+				label: rightCfg.label,
+				arrow: DIRECTION_ARROW.right,
+				hotkey: DIRECTION_KEY.right,
+				onClick: () => void this.triggerSwipe("right"),
+			});
+		}
+
+		if (this.undoBtnEl) {
+			this.undoBtnEl.disabled = this.undoStack.length === 0;
+		}
+		if (this.skipBtnEl) {
+			this.skipBtnEl.disabled = this.queue.length <= 1;
 		}
 	}
 
@@ -749,6 +1272,40 @@ export class SwipeTriageView extends ItemView {
 				.setDisabled(!this.activeDeck)
 				.onClick(() => this.openAiPromptModal())
 		);
+
+		if (this.activeDeck?.deckFilePath) {
+			const deckFilePath = this.activeDeck.deckFilePath;
+			menu.addItem((item) =>
+				item
+					.setTitle("Open _deck.md")
+					.setIcon("sliders-horizontal")
+					.onClick(() => {
+						void this.plugin.vaultService
+							.openFileByPath(deckFilePath)
+							.catch(() => new Notice("Could not open _deck.md."));
+					})
+			);
+		}
+
+		if (this.activeDeck) {
+			const sinkPaths = this.plugin.vaultService.getExistingSinkNotePaths(
+				this.activeDeck
+			);
+			for (const sinkPath of sinkPaths) {
+				const leafName = sinkPath.split("/").pop() || sinkPath;
+				menu.addItem((item) =>
+					item
+						.setTitle(`Open ${leafName}`)
+						.setIcon("bookmark")
+						.onClick(() => {
+							void this.plugin.vaultService
+								.openFileByPath(sinkPath)
+								.catch(() => new Notice(`Could not open ${leafName}.`));
+						})
+				);
+			}
+		}
+
 		menu.addItem((item) =>
 			item
 				.setTitle("New triage folder")
@@ -761,17 +1318,29 @@ export class SwipeTriageView extends ItemView {
 				.setIcon("refresh-cw")
 				.onClick(() => void this.reloadDeck())
 		);
-		if (this.hasScoredCards()) {
+
+		if (this.queue.length > 1) {
 			menu.addSeparator();
-			for (const [mode, text] of SORT_MODES) {
+			for (const mode of this.getAvailableSortModes()) {
 				menu.addItem((item) =>
 					item
-						.setTitle(`Sort by ${text.toLowerCase()}`)
+						.setTitle(`Sort by ${SORT_LABELS[mode].toLowerCase()}`)
 						.setChecked(this.sortMode === mode)
 						.onClick(() => this.setSortMode(mode))
 				);
 			}
 		}
+
+		menu.addSeparator();
+		menu.addItem((item) =>
+			item
+				.setTitle("Keyboard shortcuts")
+				.setIcon("keyboard")
+				.onClick(() =>
+					new KeyboardShortcutsModal(this.app, this.activeDeck).open()
+				)
+		);
+
 		const emptyCount = this.zeroCardFiles.length;
 		if (this.activeDeck?.mode === "cards" && emptyCount > 0) {
 			menu.addSeparator();
@@ -783,46 +1352,92 @@ export class SwipeTriageView extends ItemView {
 					.onClick(() => this.openTrashEmptyModal())
 			);
 		}
+
 		const rect = anchor.getBoundingClientRect();
 		menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
 	}
 
-	private renderDeck(stage: HTMLElement): void {
-		if (!this.activeDeck) return;
-		const stack = stage.createDiv({ cls: "st-card-stack" });
-
-		this.markdownRenderChild = new Component();
-		this.addChild(this.markdownRenderChild);
-
-		if (this.queue.length > 1) {
-			this.nextCardEl = this.createCardElement(
-				this.queue[1],
-				this.activeDeck,
-				false
-			);
-			stack.appendChild(this.nextCardEl);
-		}
-
-		this.activeCardEl = this.createCardElement(
-			this.queue[0],
-			this.activeDeck,
-			true
-		);
-		stack.appendChild(this.activeCardEl);
-
-		this.attachPointerHandlers(this.activeCardEl, this.activeDeck);
+	private renderLoadingSkeleton(stage: HTMLElement): void {
+		const skeleton = stage.createDiv({
+			cls: "st-skeleton-card",
+			attr: { "aria-busy": "true", "aria-label": "Loading triage deck" },
+		});
+		const meta = skeleton.createDiv({ cls: "st-skeleton-meta" });
+		meta.createDiv({ cls: "st-skeleton-pill st-skeleton-pill--sm" });
+		meta.createDiv({ cls: "st-skeleton-pill st-skeleton-pill--xs" });
+		const body = skeleton.createDiv({ cls: "st-skeleton-body" });
+		body.createDiv({ cls: "st-skeleton-line st-skeleton-line--title" });
+		body.createDiv({ cls: "st-skeleton-line st-skeleton-line--full" });
+		body.createDiv({ cls: "st-skeleton-line st-skeleton-line--med" });
+		body.createDiv({ cls: "st-skeleton-block" });
 	}
 
-	private createCardElement(
+	private renderDeck(
+		stage: HTMLElement,
+		enterFromDirection?: SwipeDirection
+	): void {
+		if (!this.activeDeck) return;
+		const stack = stage.createDiv({ cls: "st-card-stack" });
+		this.stackEl = stack;
+
+		// Mount bottom-to-top: back (index 2), next (index 1), active (index 0)
+		if (this.queue.length > 2) {
+			this.backSlot = this.mountCard(this.queue[2], this.activeDeck, "back");
+			stack.appendChild(this.backSlot.el);
+		}
+
+		if (this.queue.length > 1) {
+			this.nextSlot = this.mountCard(this.queue[1], this.activeDeck, "next");
+			stack.appendChild(this.nextSlot.el);
+		}
+
+		this.activeSlot = this.mountCard(this.queue[0], this.activeDeck, "active");
+		stack.appendChild(this.activeSlot.el);
+
+		if (enterFromDirection && !prefersReducedMotion()) {
+			const el = this.activeSlot.el;
+			el.addClass(`is-entering--${enterFromDirection}`);
+			// Force layout so the browser transitions cleanly back to resting state
+			void el.offsetWidth;
+			window.requestAnimationFrame(() => {
+				el.removeClass(`is-entering--${enterFromDirection}`);
+			});
+		}
+
+		this.attachPointerHandlers(this.activeSlot.el, this.activeDeck);
+	}
+
+	private renderCardMarkdown(
+		targetEl: HTMLElement,
+		markdown: string,
+		sourcePath: string,
+		component: CardRenderComponent,
+		inline = true
+	): void {
+		if (inline) targetEl.addClass("st-inline-md");
+		void MarkdownRenderer.render(this.app, markdown, targetEl, sourcePath, component)
+			.catch((err) => {
+				if (component.disposed) return;
+				console.error("Swipe Triage: could not render card Markdown", err);
+				targetEl.setText(markdown);
+			});
+	}
+
+	private mountCard(
 		card: TriageCard,
 		deck: DeckConfig,
-		isActive: boolean
-	): HTMLElement {
-		const cardEl = createDiv({
-			cls: `st-card ${isActive ? "st-card--active" : "st-card--next"}`,
-		});
+		role: "active" | "next" | "back"
+	): MountedCard {
+		const component = new CardRenderComponent();
+		this.addChild(component);
 
-		if (isActive) {
+		const cardEl = this.contentEl.doc.createElement("div");
+		cardEl.className = `st-card st-card--${role}`;
+		cardEl.tabIndex = -1;
+		if (role !== "active") cardEl.setAttribute("inert", "");
+
+		// Include stamps on active AND next so promoting next → active is instant
+		if (role !== "back") {
 			const dirs: SwipeDirection[] = ["right", "left", "down", "up"];
 			for (const dir of dirs) {
 				const cfg = deck.directions[dir];
@@ -898,13 +1513,33 @@ export class SwipeTriageView extends ItemView {
 			text: card.title,
 		});
 
+		if (role === "back") {
+			// Lightweight 3rd-card silhouette — never runs heavy MarkdownRenderer
+			const snippet =
+				card.whatItIs || stripMarkdownForPreview(card.extraMarkdown, 140);
+			if (snippet) {
+				body.createEl("p", {
+					cls: "st-section-text st-next-preview",
+					text: snippet,
+				});
+			}
+			return {
+				card,
+				deck,
+				el: cardEl,
+				component,
+				scrollCleanup: () => {},
+			};
+		}
+
 		if (card.whatItIs) {
 			const sec = body.createDiv({ cls: "st-section" });
 			sec.createDiv({
 				cls: "st-section-label",
 				text: card.mode === "notes" ? "Summary" : "What it is",
 			});
-			sec.createEl("p", { cls: "st-section-text", text: card.whatItIs });
+			const textEl = sec.createDiv({ cls: "st-section-text" });
+			this.renderCardMarkdown(textEl, card.whatItIs, card.filePath, component);
 		}
 
 		if (card.whyItMatters) {
@@ -913,17 +1548,23 @@ export class SwipeTriageView extends ItemView {
 				cls: "st-section-label",
 				text: "Why it matters",
 			});
-			whySec.createEl("p", {
-				cls: "st-section-text",
-				text: card.whyItMatters,
-			});
+			const textEl = whySec.createDiv({ cls: "st-section-text" });
+			this.renderCardMarkdown(
+				textEl,
+				card.whyItMatters,
+				card.filePath,
+				component
+			);
 		}
 
 		if (card.sourceQuote) {
-			body.createEl("blockquote", {
-				cls: "st-quote",
-				text: card.sourceQuote,
-			});
+			const quoteEl = body.createEl("blockquote", { cls: "st-quote" });
+			this.renderCardMarkdown(
+				quoteEl,
+				card.sourceQuote,
+				card.filePath,
+				component
+			);
 		}
 
 		if (card.howToTrySteps.length > 0) {
@@ -940,47 +1581,68 @@ export class SwipeTriageView extends ItemView {
 			});
 
 			if (stepCount === 1) {
-				details.createEl("p", {
-					cls: "st-how-single",
-					text: card.howToTrySteps[0],
-				});
+				const singleEl = details.createDiv({ cls: "st-how-single" });
+				this.renderCardMarkdown(
+					singleEl,
+					card.howToTrySteps[0],
+					card.filePath,
+					component
+				);
 			} else {
 				const ol = details.createEl("ol", { cls: "st-how-list" });
 				for (const step of card.howToTrySteps) {
-					ol.createEl("li", { text: step });
+					const li = ol.createEl("li");
+					this.renderCardMarkdown(li, step, card.filePath, component);
 				}
 			}
 		}
 
-		// Render note body (notes mode) or free-form extra markdown (cards mode)
-		if (card.extraMarkdown && isActive && this.markdownRenderChild) {
+		// Render full Markdown body on BOTH active and next cards so promotion has zero flash
+		if (card.extraMarkdown) {
 			const mdEl = body.createDiv({ cls: "st-markdown-body" });
-			void MarkdownRenderer.render(
-				this.app,
-				card.extraMarkdown,
-				mdEl,
-				card.filePath,
-				this.markdownRenderChild
-			);
-			// Rendered wikilinks are inert outside a Markdown view; open them in a new tab
-			mdEl.addEventListener("click", (evt) => {
-				const link = (evt.target as HTMLElement).closest("a.internal-link");
-				const href =
-					link?.getAttribute("data-href") ?? link?.getAttribute("href");
-				if (!href) return;
-				evt.preventDefault();
-				void this.app.workspace.openLinkText(
-					href,
-					card.filePath,
-					Keymap.isModEvent(evt) || "tab"
-				);
-			});
-		} else if (card.extraMarkdown && !isActive) {
-			body.createEl("p", {
-				cls: "st-section-text st-next-preview",
-				text: card.extraMarkdown.slice(0, 180),
-			});
+			this.renderCardMarkdown(mdEl, card.extraMarkdown, card.filePath, component, false);
 		}
+
+		// Delegated wikilink click handler covering both structured fields and extraMarkdown
+		body.addEventListener("click", (evt) => {
+			const link = (evt.target as Element | null)?.closest?.("a.internal-link");
+			const href =
+				link?.getAttribute("data-href") ?? link?.getAttribute("href");
+			if (!href) return;
+			evt.preventDefault();
+			void this.app.workspace.openLinkText(
+				href,
+				card.filePath,
+				Keymap.isModEvent(evt) || "tab"
+			).catch((err) => {
+				console.error("Swipe Triage: could not open card link", err);
+				new Notice("Could not open card link.");
+			});
+		});
+
+		// Scroll fade state tracking
+		const updateScrollFade = () => {
+			const canScroll = body.scrollHeight > body.clientHeight + 4;
+			body.toggleClass("is-scrolled-top", canScroll && body.scrollTop > 4);
+			body.toggleClass(
+				"is-scrollable-bottom",
+				canScroll && body.scrollTop + body.clientHeight < body.scrollHeight - 4
+			);
+		};
+		body.addEventListener("scroll", updateScrollFade, { passive: true });
+		let resizeObserver: ResizeObserver | null = null;
+		if (typeof ResizeObserver !== "undefined") {
+			resizeObserver = new ResizeObserver(updateScrollFade);
+			resizeObserver.observe(body);
+			for (const child of Array.from(body.children)) resizeObserver.observe(child);
+		}
+		const frame = body.win.requestAnimationFrame(updateScrollFade);
+
+		const scrollCleanup = () => {
+			body.win.cancelAnimationFrame(frame);
+			body.removeEventListener("scroll", updateScrollFade);
+			resizeObserver?.disconnect();
+		};
 
 		// Card footer
 		const footer = cardEl.createDiv({ cls: "st-card-footer" });
@@ -991,7 +1653,7 @@ export class SwipeTriageView extends ItemView {
 				attr: {
 					target: "_blank",
 					rel: "noopener noreferrer",
-					title: card.sourceUrl,
+					title: `${card.sourceUrl} (V)`,
 				},
 			});
 			const linkIcon = link.createSpan({ cls: "st-source-icon" });
@@ -1019,108 +1681,7 @@ export class SwipeTriageView extends ItemView {
 			});
 		}
 
-		return cardEl;
-	}
-
-	private renderActionBar(parent: HTMLElement, deck: DeckConfig): void {
-		const bar = parent.createDiv({ cls: "st-action-bar" });
-
-		const makeBtn = (opts: {
-			cls: string;
-			color?: DirectionColor;
-			icon: string;
-			label: string;
-			/** Swipe direction glyph; stays visible in the compact layout. */
-			arrow?: string;
-			hotkey: string;
-			disabled?: boolean;
-			onClick: () => void;
-		}) => {
-			const colorClass = opts.color ? ` st-color--${opts.color}` : "";
-			const btn = bar.createEl("button", {
-				cls: `st-action-btn ${opts.cls}${colorClass}`,
-				attr: {
-					"aria-label": `${opts.label} (${[opts.arrow, opts.hotkey]
-						.filter(Boolean)
-						.join(" / ")})`,
-				},
-			});
-			btn.disabled = Boolean(opts.disabled);
-			const iconWrap = btn.createSpan({ cls: "st-action-icon" });
-			setIcon(iconWrap, opts.icon);
-			btn.createSpan({ cls: "st-action-label", text: opts.label });
-			const hint = btn.createSpan({ cls: "st-action-hotkey" });
-			if (opts.arrow) {
-				hint.createSpan({ cls: "st-action-arrow", text: opts.arrow });
-			}
-			hint.createSpan({
-				cls: "st-action-key",
-				text: opts.arrow ? ` / ${opts.hotkey}` : opts.hotkey,
-			});
-			btn.addEventListener("click", opts.onClick);
-			return btn;
-		};
-
-		makeBtn({
-			cls: "st-action-btn--minor",
-			icon: "undo-2",
-			label: "Undo",
-			hotkey: Platform.isMacOS ? "⌘Z" : "Ctrl+Z",
-			disabled: this.undoStack.length === 0,
-			onClick: () => void this.undoLastAction(),
-		});
-
-		const leftCfg = deck.directions.left;
-		makeBtn({
-			cls: "st-action-btn--dir",
-			color: leftCfg.color,
-			icon: leftCfg.action === "trash" ? "trash-2" : DIRECTION_ICON.left,
-			label: leftCfg.label,
-			arrow: DIRECTION_ARROW.left,
-			hotkey: DIRECTION_KEY.left,
-			onClick: () => void this.triggerSwipe("left"),
-		});
-
-		const downCfg = deck.directions.down;
-		makeBtn({
-			cls: "st-action-btn--dir",
-			color: downCfg.color,
-			icon: DIRECTION_ICON.down,
-			label: downCfg.label,
-			arrow: DIRECTION_ARROW.down,
-			hotkey: DIRECTION_KEY.down,
-			onClick: () => void this.triggerSwipe("down"),
-		});
-
-		makeBtn({
-			cls: "st-action-btn--minor",
-			icon: "skip-forward",
-			label: "Skip",
-			hotkey: "Space",
-			onClick: () => this.skipCurrentCard(),
-		});
-
-		const upCfg = deck.directions.up;
-		makeBtn({
-			cls: "st-action-btn--dir",
-			color: upCfg.color,
-			icon: DIRECTION_ICON.up,
-			label: upCfg.label,
-			arrow: DIRECTION_ARROW.up,
-			hotkey: DIRECTION_KEY.up,
-			onClick: () => void this.triggerSwipe("up"),
-		});
-
-		const rightCfg = deck.directions.right;
-		makeBtn({
-			cls: "st-action-btn--dir",
-			color: rightCfg.color,
-			icon: DIRECTION_ICON.right,
-			label: rightCfg.label,
-			arrow: DIRECTION_ARROW.right,
-			hotkey: DIRECTION_KEY.right,
-			onClick: () => void this.triggerSwipe("right"),
-		});
+		return { card, deck, el: cardEl, component, scrollCleanup };
 	}
 
 	private renderSetupEmptyState(stage: HTMLElement): void {
@@ -1155,8 +1716,10 @@ export class SwipeTriageView extends ItemView {
 		const deck = this.activeDeck;
 		const box = stage.createDiv({ cls: "st-empty-state" });
 
-		const iconEl = box.createDiv({ cls: "st-empty-icon" });
-		setIcon(iconEl, "sparkles");
+		const iconEl = box.createDiv({
+			cls: "st-empty-icon st-empty-icon--done",
+		});
+		setIcon(iconEl, "check-circle-2");
 
 		box.createEl("h2", {
 			cls: "st-empty-title",
@@ -1175,13 +1738,34 @@ export class SwipeTriageView extends ItemView {
 		});
 
 		if (triaged > 0 && deck) {
-			const statsRow = box.createDiv({ cls: "st-empty-stats" });
 			const dirs: SwipeDirection[] = ["right", "up", "down", "left"];
+
+			// Proportional session breakdown bar
+			const barEl = box.createDiv({
+				cls: "st-session-bar",
+				attr: { "aria-hidden": "true" },
+			});
+			for (const d of dirs) {
+				const count = this.sessionStats[d];
+				if (count <= 0) continue;
+				const cfg = deck.directions[d];
+				const seg = barEl.createDiv({
+					cls: `st-session-bar-seg st-color--${cfg.color}`,
+				});
+				seg.setCssProps({
+					"--st-seg-weight": String(count),
+				});
+			}
+
+			const statsRow = box.createDiv({ cls: "st-empty-stats" });
 			for (const d of dirs) {
 				const cfg = deck.directions[d];
+				const count = this.sessionStats[d];
 				statsRow.createSpan({
-					cls: `st-stat-chip st-color--${cfg.color}`,
-					text: `${cfg.label}: ${this.sessionStats[d]}`,
+					cls: `st-stat-chip st-color--${cfg.color}${
+						count === 0 ? " is-zero" : ""
+					}`,
+					text: `${cfg.label}: ${count}`,
 				});
 			}
 		}
@@ -1191,6 +1775,22 @@ export class SwipeTriageView extends ItemView {
 		if (this.undoStack.length > 0) {
 			const undoBtn = actions.createEl("button", { text: "Undo last swipe" });
 			undoBtn.addEventListener("click", () => void this.undoLastAction());
+		}
+
+		if (deck) {
+			const sinkPaths = this.plugin.vaultService.getExistingSinkNotePaths(deck);
+			if (sinkPaths.length > 0) {
+				const primarySink = sinkPaths[0];
+				const leafName = primarySink.split("/").pop() || primarySink;
+				const sinkBtn = actions.createEl("button", {
+					text: `Open ${leafName}`,
+				});
+				sinkBtn.addEventListener("click", () => {
+					void this.plugin.vaultService
+						.openFileByPath(primarySink)
+						.catch(() => new Notice(`Could not open ${leafName}.`));
+				});
+			}
 		}
 
 		const promptBtn = actions.createEl("button", { text: "Copy AI prompt" });
@@ -1221,6 +1821,7 @@ export class SwipeTriageView extends ItemView {
 		let mode: "undecided" | "swipe" | "scroll" = "undecided";
 		let startedInBody = false;
 		let lastDirection: SwipeDirection | null = null;
+		let hadThresholdMet = false;
 
 		const resetVisuals = () => {
 			cardEl.removeClass("is-dragging");
@@ -1231,23 +1832,41 @@ export class SwipeTriageView extends ItemView {
 			});
 			delete cardEl.dataset.swipeDir;
 			delete cardEl.dataset.swipeColor;
-			if (this.nextCardEl) {
-				this.nextCardEl.setCssProps({
+			delete cardEl.dataset.thresholdMet;
+			hadThresholdMet = false;
+
+			if (this.nextSlot) {
+				this.nextSlot.el.setCssProps({
 					transform: "",
 					opacity: "",
 				});
 			}
+			if (this.backSlot) {
+				this.backSlot.el.setCssProps({
+					transform: "",
+					opacity: "",
+				});
+			}
+			if (this.actionBarEl) {
+				delete this.actionBarEl.dataset.activeDir;
+				this.actionBarEl.setCssProps({ "--st-drag-progress": "" });
+			}
 		};
 
 		const onPointerDown = (evt: PointerEvent) => {
-			if (this.isAnimating || evt.button !== 0) return;
+			if (this.isAnimating || pointerId !== null || evt.button !== 0 || !evt.isPrimary) return;
 
 			const target = evt.target as HTMLElement | null;
-			if (target?.closest("a, button, summary, input, textarea, select")) {
+			if (
+				target?.closest(
+					"a, button, summary, input, textarea, select, label"
+				)
+			) {
 				return;
 			}
 
 			pointerId = evt.pointerId;
+			this.isPointerDragging = true;
 			startX = evt.clientX;
 			startY = evt.clientY;
 			lastY = evt.clientY;
@@ -1257,6 +1876,7 @@ export class SwipeTriageView extends ItemView {
 			mode = "undecided";
 			startedInBody = Boolean(target?.closest(".st-card-body"));
 			lastDirection = null;
+			hadThresholdMet = false;
 		};
 
 		const onPointerMove = (evt: PointerEvent) => {
@@ -1290,7 +1910,6 @@ export class SwipeTriageView extends ItemView {
 				}
 
 				mode = "swipe";
-				this.isPointerDragging = true;
 				cardEl.addClass("is-dragging");
 				try {
 					cardEl.setPointerCapture(pointerId);
@@ -1328,19 +1947,58 @@ export class SwipeTriageView extends ItemView {
 			}
 
 			lastDirection = direction;
-			const rot = Math.max(-16, Math.min(16, dx * 0.045));
+			const thresholdMet = progress >= 1;
+			if (thresholdMet && !hadThresholdMet) {
+				hadThresholdMet = true;
+				if (typeof navigator !== "undefined" && "vibrate" in navigator) {
+					try {
+						navigator.vibrate(10);
+					} catch {
+						// Ignore unsupported haptics
+					}
+				}
+			} else if (!thresholdMet) {
+				hadThresholdMet = false;
+			}
+
+			const rot = Math.max(-15, Math.min(15, dx * 0.042));
 			cardEl.dataset.swipeDir = direction;
 			cardEl.dataset.swipeColor = deck.directions[direction].color;
+			if (thresholdMet) {
+				cardEl.dataset.thresholdMet = "true";
+			} else {
+				delete cardEl.dataset.thresholdMet;
+			}
 			cardEl.setCssProps({
 				transform: `translate3d(${dx}px, ${dy}px, 0) rotate(${rot}deg)`,
 				"--st-swipe-progress": progress.toFixed(3),
 			});
 
-			if (this.nextCardEl) {
-				const scale = 0.95 + 0.045 * progress;
-				const offsetY = 10 - 8 * progress;
-				const opacity = 0.55 + 0.4 * progress;
-				this.nextCardEl.setCssProps({
+			// Live-link bottom action bar to current drag direction
+			if (this.actionBarEl) {
+				this.actionBarEl.dataset.activeDir = direction;
+				this.actionBarEl.setCssProps({
+					"--st-drag-progress": progress.toFixed(3),
+				});
+			}
+
+			// Smoothly elevate underlying stack cards
+			if (this.nextSlot) {
+				const scale = 0.96 + 0.04 * progress;
+				const offsetY = 10 - 10 * progress;
+				const opacity = 0.68 + 0.32 * progress;
+				this.nextSlot.el.setCssProps({
+					transform: `scale(${scale.toFixed(3)}) translateY(${offsetY.toFixed(
+						1
+					)}px)`,
+					opacity: opacity.toFixed(3),
+				});
+			}
+			if (this.backSlot) {
+				const scale = 0.92 + 0.04 * progress;
+				const offsetY = 19 - 9 * progress;
+				const opacity = 0.34 + 0.34 * progress;
+				this.backSlot.el.setCssProps({
 					transform: `scale(${scale.toFixed(3)}) translateY(${offsetY.toFixed(
 						1
 					)}px)`,
@@ -1394,17 +2052,28 @@ export class SwipeTriageView extends ItemView {
 
 		const onPointerUp = (evt: PointerEvent) => finishPointer(evt, false);
 		const onPointerCancel = (evt: PointerEvent) => finishPointer(evt, true);
+		const onPointerLeave = (evt: PointerEvent) => {
+			if (!cardEl.hasPointerCapture(evt.pointerId)) finishPointer(evt, true);
+		};
 
 		cardEl.addEventListener("pointerdown", onPointerDown);
 		cardEl.addEventListener("pointermove", onPointerMove);
 		cardEl.addEventListener("pointerup", onPointerUp);
 		cardEl.addEventListener("pointercancel", onPointerCancel);
+		cardEl.addEventListener("lostpointercapture", onPointerCancel);
+		cardEl.addEventListener("pointerleave", onPointerLeave);
 
 		this.pointerCleanup = () => {
 			cardEl.removeEventListener("pointerdown", onPointerDown);
 			cardEl.removeEventListener("pointermove", onPointerMove);
 			cardEl.removeEventListener("pointerup", onPointerUp);
 			cardEl.removeEventListener("pointercancel", onPointerCancel);
+			cardEl.removeEventListener("lostpointercapture", onPointerCancel);
+			cardEl.removeEventListener("pointerleave", onPointerLeave);
+			if (pointerId !== null && cardEl.hasPointerCapture(pointerId)) {
+				cardEl.releasePointerCapture(pointerId);
+			}
+			pointerId = null;
 		};
 	}
 }

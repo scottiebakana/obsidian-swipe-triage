@@ -1,4 +1,4 @@
-import { Notice, Plugin, WorkspaceLeaf } from "obsidian";
+import { Notice, Plugin, TFolder, WorkspaceLeaf, normalizePath } from "obsidian";
 import {
 	AiPromptModal,
 	CreateTriageFolderModal,
@@ -43,8 +43,7 @@ export default class SwipeTriagePlugin extends Plugin {
 					this.app,
 					this.vaultService,
 					(deck) => {
-						this.settings.activeDeckId = deck.id;
-						void this.saveSettings().then(async () => {
+						void this.selectScaffoldedDeck(deck).then(async () => {
 							await this.activateView();
 							this.refreshOpenViews();
 						});
@@ -92,6 +91,53 @@ export default class SwipeTriagePlugin extends Plugin {
 			},
 		});
 
+		this.registerEvent(
+			this.app.workspace.on("file-menu", (menu, file) => {
+				if (!(file instanceof TFolder)) return;
+				const folderPath = file.isRoot() ? "" : normalizePath(file.path);
+				const decks = this.vaultService.getAllDecks(this.settings);
+				const matchingDeck = decks.find(
+					(d) =>
+						normalizePath(d.folderPath.trim()) ===
+						(folderPath ? normalizePath(folderPath) : "/")
+				);
+
+				if (matchingDeck) {
+					menu.addItem((item) =>
+						item
+							.setTitle("Open in Swipe Triage")
+							.setIcon("layers")
+							.onClick(() => {
+								this.settings.activeDeckId = matchingDeck.id;
+								void this.saveSettings().then(async () => {
+									await this.activateView();
+									this.refreshOpenViews();
+								});
+							})
+					);
+				} else if (!file.isRoot()) {
+					menu.addItem((item) =>
+						item
+							.setTitle("Create Swipe Triage deck here")
+							.setIcon("layers")
+							.onClick(() => {
+								new CreateTriageFolderModal(
+									this.app,
+									this.vaultService,
+									(deck) => {
+										void this.selectScaffoldedDeck(deck).then(async () => {
+											await this.activateView();
+											this.refreshOpenViews();
+										});
+									},
+									folderPath
+								).open();
+							})
+					);
+				}
+			})
+		);
+
 		this.addSettingTab(new SwipeTriageSettingTab(this.app, this));
 	}
 
@@ -107,15 +153,24 @@ export default class SwipeTriagePlugin extends Plugin {
 			activeDeckId: loaded.activeDeckId ?? defaults.activeDeckId,
 			autoDiscoverDeckFiles:
 				loaded.autoDiscoverDeckFiles ?? defaults.autoDiscoverDeckFiles,
-			decks:
-				Array.isArray(loaded.decks) && loaded.decks.length > 0
-					? loaded.decks
-					: defaults.decks,
+			decks: Array.isArray(loaded.decks) ? loaded.decks : defaults.decks,
 		};
 	}
 
 	async saveSettings(): Promise<void> {
 		await this.saveData(this.settings);
+	}
+
+	async selectScaffoldedDeck(deck: DeckConfig): Promise<void> {
+		const existing = this.vaultService.getAllDecks(this.settings).find(
+			(item) => normalizePath(item.folderPath) === normalizePath(deck.folderPath)
+		);
+		const selected = existing?.id ?? deck.id;
+		if (!this.settings.autoDiscoverDeckFiles && !existing) {
+			this.settings.decks.push(deck);
+		}
+		this.settings.activeDeckId = selected;
+		await this.saveSettings();
 	}
 
 	resolveActiveDeck(): DeckConfig | null {

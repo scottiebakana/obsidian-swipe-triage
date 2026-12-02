@@ -14,24 +14,19 @@ interface LineToken {
 const MAX_NOTE_PREVIEW_CHARS = 3500;
 
 /**
- * Splits text into lines while preserving each line's exact terminator (\r\n, \n, or "").
+ * Splits text into lines while preserving CRLF, LF, and lone CR terminators.
  */
 export function splitLinesPreservingEol(content: string): LineToken[] {
 	if (content.length === 0) {
 		return [];
 	}
 	const tokens: LineToken[] = [];
-	const regex = /([^\r\n]*)(\r\n|\n|$)/g;
-	let match: RegExpExecArray | null;
-	while ((match = regex.exec(content)) !== null) {
-		if (match[0].length === 0) {
-			break;
-		}
-		tokens.push({ text: match[1], eol: match[2] });
-		if (regex.lastIndex >= content.length) {
-			break;
-		}
+	let start = 0;
+	for (const match of content.matchAll(/\r\n|\r|\n/g)) {
+		tokens.push({ text: content.slice(start, match.index), eol: match[0] });
+		start = match.index + match[0].length;
 	}
+	if (start < content.length) tokens.push({ text: content.slice(start), eol: "" });
 	return tokens;
 }
 
@@ -51,9 +46,13 @@ function escapeRegExp(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function buildVerdictRegex(verdictField: string): RegExp {
+function verdictLabelPattern(verdictField: string): string {
 	const field = escapeRegExp(verdictField.trim() || "Verdict");
-	return new RegExp(`^\\*\\*${field}:\\*\\*\\s*(.*)$`, "i");
+	return `\\*\\*${field}(?::\\*\\*|\\*\\*:)`;
+}
+
+function buildVerdictRegex(verdictField: string): RegExp {
+	return new RegExp(`^${verdictLabelPattern(verdictField)}\\s*(.*)$`, "i");
 }
 
 /**
@@ -127,7 +126,7 @@ export function validateDeckPatterns(
 
 /**
  * Checks whether a filename matches a deck's include and exclude regex patterns.
- * Fails closed (returns false) if `filePattern` is malformed so typos never flood the deck.
+ * Fails closed (returns false) if either pattern is malformed so typos never flood the deck.
  */
 export function matchesDeckFileFilters(
 	fileName: string,
@@ -140,7 +139,7 @@ export function matchesDeckFileFilters(
 				return false;
 			}
 		} catch {
-			// Malformed excludePattern is surfaced via validateDeckPatterns
+			return false;
 		}
 	}
 
@@ -160,8 +159,16 @@ export function matchesDeckFileFilters(
  * Extracts a YYYY-MM-DD date from a filename if present.
  */
 export function extractDateFromFileName(fileName: string): string {
-	const match = /(\d{4}-\d{2}-\d{2})/.exec(fileName);
-	return match ? match[1] : "";
+	for (const [date] of fileName.matchAll(/\d{4}-\d{2}-\d{2}/g)) {
+		if (isCalendarDate(date)) return date;
+	}
+	return "";
+}
+
+function isCalendarDate(date: string): boolean {
+	const time = Date.parse(date);
+	return /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+		Number.isFinite(time) && new Date(time).toISOString().startsWith(date);
 }
 
 /**
@@ -171,17 +178,18 @@ export function extractDateFromFileName(fileName: string): string {
 export function formatLocalDate(ms: number = Date.now()): string {
 	if (!Number.isFinite(ms) || ms <= 0) return "";
 	const d = new Date(ms);
+	if (!Number.isFinite(d.getTime()) || d.getFullYear() > 9999) return "";
 	const pad = (n: number) => String(n).padStart(2, "0");
 	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-function findBodyStartLine(lines: LineToken[]): number {
-	if (lines.length === 0 || lines[0].text.trim() !== "---") {
+export function findBodyStartLine(lines: LineToken[]): number {
+	if (lines.length === 0 || lines[0].text.replace(/^\uFEFF/, "").trimEnd() !== "---") {
 		return 0;
 	}
 	for (let i = 1; i < lines.length; i++) {
-		const trimmed = lines[i].text.trim();
-		if (trimmed === "---" || trimmed === "...") {
+		const delimiter = lines[i].text.trimEnd();
+		if (delimiter === "---" || delimiter === "...") {
 			return i + 1;
 		}
 	}
@@ -227,7 +235,8 @@ function findCardSlices(
 
 	const headingIndices: number[] = [];
 	for (let i = bodyStart; i < lines.length; i++) {
-		if (!fenced[i] && headingRe.test(lines[i].text)) {
+		const text = i === 0 ? lines[i].text.replace(/^\uFEFF/, "") : lines[i].text;
+		if (!fenced[i] && headingRe.test(text)) {
 			headingIndices.push(i);
 		}
 	}
@@ -285,7 +294,9 @@ function parseSourceField(rawValue: string): {
 	}
 
 	// Greedy (.+) handles nested brackets such as [[AINews] Title](https://...)
-	const mdLinkMatch = /^\[(.+)\]\((https?:\/\/[^\s)]+)\)$/.exec(working);
+	// Balanced parens allow Wikipedia-style URLs like .../Rust_(programming_language)
+	const mdLinkMatch =
+		/^\[(.+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)$/.exec(working);
 	if (mdLinkMatch) {
 		return {
 			label: mdLinkMatch[1].trim(),
@@ -294,9 +305,9 @@ function parseSourceField(rawValue: string): {
 		};
 	}
 
-	const urlMatch = /(https?:\/\/\S+)/.exec(working);
+	const urlMatch = /(https?:\/\/(?:[^\s()]|\([^\s()]*\))+)/.exec(working);
 	if (urlMatch) {
-		const url = urlMatch[1].replace(/[).,;]+$/, "");
+		const url = urlMatch[1].replace(/[.,;]+$/, "");
 		return { label: url, url, via };
 	}
 
@@ -317,7 +328,7 @@ function stripOuterQuotes(value: string): string {
 function isKnownFieldStart(trimmed: string, verdictRe: RegExp): boolean {
 	return (
 		verdictRe.test(trimmed) ||
-		/^\*\*(What it is|Summary|Why it matters(?: for you)?|Why|How to try it|Next steps|Steps|Effort|Time|Score|Source Quote|Source|Link|Warning):\*\*/i.test(
+		/^\*\*(What it is|Summary|Why it matters(?: for you)?|Why|How to try it|Next steps|Steps|Effort|Time|Score|Source Quote|Source|Link|Warning)(?::\*\*|\*\*:)/i.test(
 			trimmed
 		) ||
 		trimmed.startsWith(">") ||
@@ -361,9 +372,10 @@ export function parseDigestFile(
 			title = numberedMatch[2].trim();
 			headingSubpath = headingContent;
 		} else {
-			const linkHeadingMatch = /^\[(.+)\]\((https?:\/\/[^\s)]+)\)$/.exec(
-				headingContent
-			);
+			const linkHeadingMatch =
+				/^\[(.+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)$/.exec(
+					headingContent
+				);
 			if (linkHeadingMatch) {
 				title = linkHeadingMatch[1].trim();
 				headingSubpath = title;
@@ -419,10 +431,9 @@ export function parseDigestFile(
 				continue;
 			}
 
-			// Bold score line: **Score:** 9.0
-			const scoreBoldMatch = /^\*\*Score:\*\*\s*(\d+(?:\.\d+)?)(.*)$/i.exec(
-				trimmed
-			);
+			// Bold score line: **Score:** 9.0 or **Score**: 9.0
+			const scoreBoldMatch =
+				/^\*\*Score(?::\*\*|\*\*:)\s*(\d+(?:\.\d+)?)(.*)$/i.exec(trimmed);
 			if (scoreBoldMatch) {
 				score = parseFloat(scoreBoldMatch[1]);
 				if (/multiple sources/i.test(scoreBoldMatch[2])) {
@@ -440,7 +451,7 @@ export function parseDigestFile(
 				continue;
 			}
 
-			const warningMatch = /^\*\*Warning:\*\*\s*(.+)$/i.exec(trimmed);
+			const warningMatch = /^\*\*Warning(?::\*\*|\*\*:)\s*(.+)$/i.exec(trimmed);
 			if (warningMatch) {
 				unverifiedQuote = true;
 				warningText = warningMatch[1].trim();
@@ -456,9 +467,8 @@ export function parseDigestFile(
 			}
 
 			// What it is / Summary
-			const whatMatch = /^\*\*(?:What it is|Summary):\*\*\s*(.*)$/i.exec(
-				trimmed
-			);
+			const whatMatch =
+				/^\*\*(?:What it is|Summary)(?::\*\*|\*\*:)\s*(.*)$/i.exec(trimmed);
 			if (whatMatch) {
 				const parts = whatMatch[1].trim() ? [whatMatch[1].trim()] : [];
 				i++;
@@ -475,7 +485,9 @@ export function parseDigestFile(
 
 			// Why it matters
 			const whyMatch =
-				/^\*\*(?:Why it matters(?: for you)?|Why):\*\*\s*(.*)$/i.exec(trimmed);
+				/^\*\*(?:Why it matters(?: for you)?|Why)(?::\*\*|\*\*:)\s*(.*)$/i.exec(
+					trimmed
+				);
 			if (whyMatch) {
 				const parts = whyMatch[1].trim() ? [whyMatch[1].trim()] : [];
 				i++;
@@ -492,7 +504,9 @@ export function parseDigestFile(
 
 			// How to try it / Next steps / Steps
 			const howMatch =
-				/^\*\*(?:How to try it|Next steps|Steps):\*\*\s*(.*)$/i.exec(trimmed);
+				/^\*\*(?:How to try it|Next steps|Steps)(?::\*\*|\*\*:)\s*(.*)$/i.exec(
+					trimmed
+				);
 			if (howMatch) {
 				if (howMatch[1].trim()) {
 					howToTrySteps.push(howMatch[1].trim());
@@ -519,7 +533,9 @@ export function parseDigestFile(
 			}
 
 			// Effort / Time
-			const effortMatch = /^\*\*(?:Effort|Time):\*\*\s*(.*)$/i.exec(trimmed);
+			const effortMatch = /^\*\*(?:Effort|Time)(?::\*\*|\*\*:)\s*(.*)$/i.exec(
+				trimmed
+			);
 			if (effortMatch) {
 				effort = effortMatch[1].trim();
 				i++;
@@ -527,7 +543,8 @@ export function parseDigestFile(
 			}
 
 			// Legacy **Source Quote:**
-			const legacyQuoteMatch = /^\*\*Source Quote:\*\*\s*(.*)$/i.exec(trimmed);
+			const legacyQuoteMatch =
+				/^\*\*Source Quote(?::\*\*|\*\*:)\s*(.*)$/i.exec(trimmed);
 			if (legacyQuoteMatch) {
 				const cleaned = stripOuterQuotes(legacyQuoteMatch[1]);
 				if (cleaned) quoteLines.push(cleaned);
@@ -536,7 +553,9 @@ export function parseDigestFile(
 			}
 
 			// Source / Link
-			const sourceMatch = /^\*\*(?:Source|Link):\*\*\s*(.*)$/i.exec(trimmed);
+			const sourceMatch = /^\*\*(?:Source|Link)(?::\*\*|\*\*:)\s*(.*)$/i.exec(
+				trimmed
+			);
 			if (sourceMatch) {
 				const parsed = parseSourceField(sourceMatch[1]);
 				if (parsed.label) sourceLabel = parsed.label;
@@ -603,18 +622,18 @@ export function parseDigestFile(
 	};
 }
 
-function getFrontmatterValue(
+export function getFrontmatterValue(
 	fm: Record<string, unknown> | undefined | null,
 	keys: string[]
 ): unknown {
 	if (!fm) return undefined;
 	const entries = Object.entries(fm);
 	for (const key of keys) {
-		if (key in fm && fm[key] !== undefined && fm[key] !== null) {
+		if (Object.prototype.hasOwnProperty.call(fm, key) && fm[key] !== undefined && fm[key] !== null) {
 			return fm[key];
 		}
 		const lower = key.toLowerCase();
-		const found = entries.find(([k]) => k.toLowerCase() === lower);
+		const found = entries.find(([k, value]) => k.toLowerCase() === lower && value != null);
 		if (found && found[1] !== undefined && found[1] !== null) {
 			return found[1];
 		}
@@ -625,7 +644,7 @@ function getFrontmatterValue(
 function asTrimmedString(val: unknown): string {
 	if (typeof val === "string") return val.trim();
 	if (typeof val === "number" || typeof val === "boolean") return String(val);
-	if (val instanceof Date) return val.toISOString().slice(0, 10);
+	if (val instanceof Date && Number.isFinite(val.getTime())) return val.toISOString().slice(0, 10);
 	return "";
 }
 
@@ -685,9 +704,8 @@ export function parseNoteCard(
 	const rawDate = asTrimmedString(
 		getFrontmatterValue(frontmatter, ["date", "created", "updated"])
 	);
-	const dateMatch = /(\d{4}-\d{2}-\d{2})/.exec(rawDate);
 	const date =
-		(dateMatch ? dateMatch[1] : "") ||
+		extractDateFromFileName(rawDate) ||
 		extractDateFromFileName(fileName) ||
 		formatLocalDate(ctimeMs);
 
@@ -773,8 +791,20 @@ export function parseNoteCard(
 export interface VerdictUpdateResult {
 	updatedContent: string;
 	previousVerdict: string;
+	/** Exact original text of the verdict line (without EOL), for byte-exact undo. */
+	previousLineText: string;
 	changed: boolean;
 	remainingPendingCount: number;
+}
+
+export interface VerdictUpdateOptions {
+	/**
+	 * Exact verdict line captured by a previous update. When it still parses to
+	 * `newVerdict`, it is written back verbatim so undo restores the original
+	 * spacing (e.g. `**Verdict:**` with no value, or `**Verdict**:pending  `).
+	 */
+	restoreLineText?: string;
+	expectedVerdict?: string;
 }
 
 /**
@@ -791,7 +821,8 @@ export function updateCardVerdictInContent(
 		bodyFingerprint?: string;
 	},
 	newVerdict: string,
-	deck: Pick<DeckConfig, "headingLevel" | "verdictField" | "pendingValue">
+	deck: Pick<DeckConfig, "headingLevel" | "verdictField" | "pendingValue">,
+	options: VerdictUpdateOptions = {}
 ): VerdictUpdateResult {
 	const lines = splitLinesPreservingEol(content);
 	const slices = findCardSlices(lines, deck.headingLevel, deck.verdictField);
@@ -811,8 +842,7 @@ export function updateCardVerdictInContent(
 	if (headingMatches.length === 1) {
 		const single = headingMatches[0].slice;
 		if (
-			target.bodyFingerprint &&
-			single.bodyFingerprint &&
+			target.bodyFingerprint !== undefined &&
 			single.bodyFingerprint !== target.bodyFingerprint
 		) {
 			throw new StaleDeckError(
@@ -850,11 +880,44 @@ export function updateCardVerdictInContent(
 
 	const previousVerdict = matchedSlice.verdictValue;
 	const targetLine = lines[matchedSlice.verdictLineIndex];
-	const prefixMatch = /^(\s*\*\*[^*]+:\*\*)/.exec(targetLine.text);
-	const labelPrefix = prefixMatch
-		? prefixMatch[1]
-		: `**${deck.verdictField}:**`;
-	const nextLineText = `${labelPrefix} ${newVerdict}`;
+	const nextVerdict = newVerdict.trim();
+	if (/[\r\n]/.test(newVerdict)) {
+		throw new Error("A digest verdict must fit on one line.");
+	}
+	if (
+		options.expectedVerdict !== undefined &&
+		previousVerdict.toLowerCase() !== options.expectedVerdict.toLowerCase()
+	) {
+		throw new StaleDeckError("card-ambiguous", "The card verdict changed externally.");
+	}
+	let nextLineText: string;
+	const restore = options.restoreLineText;
+	const restoreMatch =
+		restore !== undefined
+			? buildVerdictRegex(deck.verdictField).exec(restore.trim())
+			: null;
+	if (
+		restore !== undefined &&
+		!/[\r\n]/.test(restore) &&
+		restoreMatch &&
+		restoreMatch[1].trim() === nextVerdict
+	) {
+		nextLineText = restore;
+	} else if (nextVerdict === previousVerdict) {
+		nextLineText = targetLine.text;
+	} else {
+		// Preserve label style, separator spacing, and trailing whitespace
+		const lineMatch = new RegExp(
+			`^(\\s*${verdictLabelPattern(deck.verdictField)})([ \t]*)(.*?)([ \t]*)$`, "i"
+		).exec(targetLine.text);
+		if (lineMatch) {
+			const [, labelPrefix, sep, value, trail] = lineMatch;
+			const nextSep = sep || (!value && nextVerdict ? " " : "");
+			nextLineText = `${labelPrefix}${nextSep}${nextVerdict}${trail}`;
+		} else {
+			nextLineText = `**${deck.verdictField}:** ${nextVerdict}`;
+		}
+	}
 	const changed = targetLine.text !== nextLineText;
 
 	lines[matchedSlice.verdictLineIndex] = {
@@ -877,6 +940,7 @@ export function updateCardVerdictInContent(
 	return {
 		updatedContent: joinLinesPreservingEol(lines),
 		previousVerdict,
+		previousLineText: targetLine.text,
 		changed,
 		remainingPendingCount,
 	};
@@ -1083,7 +1147,7 @@ export function removeSinkEntry(
 }
 
 /**
- * Sorts cards either newest-first or highest-score-first.
+ * Sorts cards newest-first, oldest-first (FIFO), or highest-score-first.
  */
 export function sortCards(cards: TriageCard[], mode: SortMode): TriageCard[] {
 	const copy = [...cards];
@@ -1095,9 +1159,19 @@ export function sortCards(cards: TriageCard[], mode: SortMode): TriageCard[] {
 				return scoreB - scoreA;
 			}
 		}
-		const dateCmp = b.date.localeCompare(a.date);
-		if (dateCmp !== 0) {
-			return dateCmp;
+		if (mode === "oldest") {
+			if (a.date && b.date) {
+				const dateCmp = a.date.localeCompare(b.date);
+				if (dateCmp !== 0) return dateCmp;
+			} else if (a.date !== b.date) {
+				// Dated items first, undated items after
+				return a.date ? -1 : 1;
+			}
+		} else {
+			const dateCmp = b.date.localeCompare(a.date);
+			if (dateCmp !== 0) {
+				return dateCmp;
+			}
 		}
 		const numA = a.cardNumber ?? Number.MAX_SAFE_INTEGER;
 		const numB = b.cardNumber ?? Number.MAX_SAFE_INTEGER;
@@ -1107,4 +1181,25 @@ export function sortCards(cards: TriageCard[], mode: SortMode): TriageCard[] {
 		return a.title.localeCompare(b.title);
 	});
 	return copy;
+}
+
+/**
+ * Strips lightweight Markdown formatting so peeking/preview card snippets read
+ * as clean prose instead of raw syntax characters.
+ */
+export function stripMarkdownForPreview(md: string, maxChars = 180): string {
+	const cleaned = md
+		.replace(/```[\s\S]*?```/g, " ")
+		.replace(/`([^`]+)`/g, "$1")
+		.replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+		.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+		.replace(/\[\[([^|\]]+)\|([^\]]+)\]\]/g, "$2")
+		.replace(/\[\[([^\]]+)\]\]/g, "$1")
+		.replace(/^#{1,6}\s+/gm, "")
+		.replace(/^[>\-*+]\s+/gm, "")
+		.replace(/(\*\*|__|\*|_|~~)/g, "")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (cleaned.length <= maxChars) return cleaned;
+	return cleaned.slice(0, maxChars).trimEnd() + "…";
 }

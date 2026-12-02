@@ -1,4 +1,4 @@
-import { App, TFile, TFolder, normalizePath } from "obsidian";
+import { App, TFile, TFolder, normalizePath, parseYaml } from "obsidian";
 import {
 	DECK_CONFIG_FILENAME,
 	generateDeckFileMarkdown,
@@ -7,6 +7,10 @@ import {
 } from "./deckConfig";
 import {
 	appendSinkEntry,
+	detectLineEnding,
+	findBodyStartLine,
+	joinLinesPreservingEol,
+	splitLinesPreservingEol,
 	formatLocalDate,
 	formatSinkEntry,
 	matchesDeckFileFilters,
@@ -21,6 +25,7 @@ import {
 	DeckAlreadyExistsError,
 	StaleDeckError,
 	type DeckConfig,
+	type DigestStatusPatch,
 	type DirectionConfig,
 	type PresetId,
 	type SwipeDirection,
@@ -54,8 +59,103 @@ function noteVerdictValue(cfg: DirectionConfig): string {
 	return cfg.label.trim().toLowerCase();
 }
 
+/** Finds an existing frontmatter key matching `target` case-insensitively. */
+function findFrontmatterKey(
+	fm: Record<string, unknown>,
+	target: string
+): string | undefined {
+	if (Object.prototype.hasOwnProperty.call(fm, target)) return target;
+	const lower = target.toLowerCase();
+	return Object.keys(fm).find((k) => k.toLowerCase() === lower);
+}
+
+function readFrontmatter(content: string): Record<string, unknown> | undefined {
+	const lines = splitLinesPreservingEol(content);
+	const end = findBodyStartLine(lines);
+	if (!end) return undefined;
+	try {
+		const value: unknown = parseYaml(joinLinesPreservingEol(lines.slice(1, end - 1)));
+		return value && typeof value === "object" && !Array.isArray(value)
+			? value as Record<string, unknown>
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Updates the status property without serializing the rest of the YAML. */
+function markDigestReviewed(content: string, status: string): {
+	content: string;
+	patch?: DigestStatusPatch;
+} {
+	const lines = splitLinesPreservingEol(content);
+	const end = findBodyStartLine(lines);
+	const eol = detectLineEnding(content);
+	const yamlValue = /^[a-z][\w-]*$/i.test(status) && parseYaml(status) === status
+		? status
+		: JSON.stringify(status);
+	if (!end) {
+		const before = content.startsWith("\uFEFF") ? "\uFEFF" : "";
+		const after = `${before}---${eol}status: ${yamlValue}${eol}---${eol}`;
+		return { content: after + content.slice(before.length), patch: { kind: "frontmatter", before, after } };
+	}
+
+	const originalFrontmatter = joinLinesPreservingEol(lines.slice(0, end));
+	const fm = readFrontmatter(originalFrontmatter);
+	const key = fm && findFrontmatterKey(fm, "status");
+	let patch: DigestStatusPatch;
+	if (fm && key) {
+		const current = fm[key];
+		if (typeof current !== "string" || !/^(new|active)$/i.test(current)) return { content };
+		const scalar = /^(?<prefix>(["']?)(?<key>status)\2[ \t]*:[ \t]+)(?:"(?:new|active)"|'(?:new|active)'|new|active)(?<tail>[ \t]*(?:#.*)?)$/i;
+		const index = lines.slice(1, end - 1).findIndex(
+			(line) => scalar.exec(line.text)?.groups?.key === key
+		);
+		if (index === -1) return { content };
+		const line = lines[index + 1];
+		const groups = scalar.exec(line.text)!.groups!;
+		const before = line.text + line.eol;
+		line.text = `${groups.prefix}${yamlValue}${groups.tail}`;
+		patch = { kind: "line", before, after: line.text + line.eol };
+	} else {
+		const line = { text: `status: ${yamlValue}`, eol };
+		lines.splice(end - 1, 0, line);
+		patch = { kind: "line", before: "", after: line.text + line.eol };
+	}
+
+	// A line edit is safe only if the edited YAML still resolves to the intended status.
+	const updatedFrontmatter = joinLinesPreservingEol(lines.slice(0, findBodyStartLine(lines)));
+	const next = readFrontmatter(updatedFrontmatter);
+	if (next?.[key ?? "status"] !== status) return { content };
+	return { content: updatedFrontmatter + content.slice(originalFrontmatter.length), patch };
+}
+
+function restoreReviewedStatus(content: string, patch?: DigestStatusPatch): string {
+	if (!patch) return content;
+	if (patch.kind === "frontmatter" && content.startsWith(patch.after)) {
+		return patch.before + content.slice(patch.after.length);
+	}
+	if (patch.kind === "line") {
+		const lines = splitLinesPreservingEol(content);
+		const end = findBodyStartLine(lines);
+		const indexes = lines.slice(1, end - 1).flatMap(
+			(line, index) => line.text + line.eol === patch.after ? [index + 1] : []
+		);
+		if (indexes.length === 1) {
+			const [index] = indexes;
+			lines.splice(index, 1, ...splitLinesPreservingEol(patch.before));
+			return joinLinesPreservingEol(lines);
+		}
+	}
+	throw new StaleDeckError("card-ambiguous", "The digest status changed externally.");
+}
+
 export class SwipeTriageVaultService {
 	private app: App;
+	private cardFiles = new WeakMap<TriageCard, TFile>();
+	private undoFiles = new WeakMap<SwipeUndoEntry, TFile>();
+	private freshDeckFiles = new WeakMap<TFile, DeckConfig>();
+	private writeQueue: Promise<unknown> = Promise.resolve();
 
 	constructor(app: App) {
 		this.app = app;
@@ -74,11 +174,10 @@ export class SwipeTriageVaultService {
 				if (file.name !== DECK_CONFIG_FILENAME) continue;
 				const cache = this.app.metadataCache.getFileCache(file);
 				const folderPath = file.parent?.isRoot() ? "" : file.parent?.path ?? "";
-				const parsed = parseDeckConfigFromFrontmatter(
-					cache?.frontmatter,
-					folderPath,
-					file.path
-				);
+				const parsed = cache
+					? parseDeckConfigFromFrontmatter(cache.frontmatter, folderPath, file.path)
+					: this.freshDeckFiles.get(file);
+				if (cache) this.freshDeckFiles.delete(file);
 				if (parsed) {
 					discoveredByFolder.set(normalizePath(parsed.folderPath), parsed);
 				}
@@ -90,7 +189,8 @@ export class SwipeTriageVaultService {
 
 		for (const deck of settings.decks) {
 			const normFolder = normalizePath(deck.folderPath.trim());
-			const discovered = discoveredByFolder.get(normFolder);
+			const discovered = discoveredByFolder.get(normFolder) ??
+				(deck.source === "deck-file" ? this.getExistingDeckConfig(normFolder) : null);
 			if (discovered) {
 				result.push({ ...discovered, id: deck.id });
 				seenFolders.add(normFolder);
@@ -129,11 +229,9 @@ export class SwipeTriageVaultService {
 		if (!deckFile) return null;
 		const cache = this.app.metadataCache.getFileCache(deckFile);
 		const cleaned = folderPath.trim().replace(/^\/+|\/+$/g, "");
-		return parseDeckConfigFromFrontmatter(
-			cache?.frontmatter,
-			cleaned,
-			deckFile.path
-		);
+		return cache
+			? parseDeckConfigFromFrontmatter(cache.frontmatter, cleaned, deckFile.path)
+			: this.freshDeckFiles.get(deckFile) ?? null;
 	}
 
 	private getExcludedSinkPaths(deck: DeckConfig): Set<string> {
@@ -141,11 +239,34 @@ export class SwipeTriageVaultService {
 		const dirs: SwipeDirection[] = ["left", "down", "right", "up"];
 		for (const d of dirs) {
 			const target = deck.directions[d].targetNote?.trim();
-			if (target) {
+			if (deck.directions[d].action === "append-note" && target) {
 				paths.add(sinkNotePath(target).toLowerCase());
 			}
 		}
 		return paths;
+	}
+
+	/**
+	 * Returns unique sink note paths configured on `append-note` directions
+	 * that currently exist in the vault.
+	 */
+	getExistingSinkNotePaths(deck: DeckConfig): string[] {
+		const seen = new Set<string>();
+		const result: string[] = [];
+		const dirs: SwipeDirection[] = ["right", "up", "down", "left"];
+		for (const d of dirs) {
+			const cfg = deck.directions[d];
+			if (cfg.action !== "append-note" || !cfg.targetNote?.trim()) continue;
+			const path = sinkNotePath(cfg.targetNote);
+			const key = path.toLowerCase();
+			if (seen.has(key)) continue;
+			seen.add(key);
+			const existing = this.app.vault.getAbstractFileByPath(path);
+			if (existing instanceof TFile) {
+				result.push(existing.path);
+			}
+		}
+		return result;
 	}
 
 	/**
@@ -201,17 +322,17 @@ export class SwipeTriageVaultService {
 				if (parsed.isZeroCard) {
 					zeroCardFiles.push(file);
 				} else {
+					for (const card of parsed.pendingCards) this.cardFiles.set(card, file);
 					pendingCards.push(...parsed.pendingCards);
 				}
 			}
 		} else {
 			for (const file of candidateFiles) {
 				totalCardCount++;
-				const cache = this.app.metadataCache.getFileCache(file);
 				const content = await this.app.vault.cachedRead(file);
 				const card = parseNoteCard(
 					content,
-					cache?.frontmatter,
+					readFrontmatter(content),
 					file.path,
 					file.name,
 					file.basename,
@@ -219,6 +340,7 @@ export class SwipeTriageVaultService {
 					deck
 				);
 				if (card) {
+					this.cardFiles.set(card, file);
 					pendingCards.push(card);
 				}
 			}
@@ -233,27 +355,37 @@ export class SwipeTriageVaultService {
 		};
 	}
 
-	/**
-	 * Applies a swipe direction's action to the card and returns an UndoEntry.
-	 * Rolls back partial writes if a downstream destination step (move or sink append) fails.
-	 */
-	async applySwipe(
+	/** Serialize writes from any open triage pane in this vault. */
+	private enqueueWrite<T>(write: () => Promise<T>): Promise<T> {
+		const result = this.writeQueue.then(write);
+		this.writeQueue = result.catch(() => {});
+		return result;
+	}
+
+	/** Applies a swipe, rolling back the source verdict if the destination step fails. */
+	applySwipe(deck: DeckConfig, card: TriageCard, direction: SwipeDirection): Promise<SwipeUndoEntry> {
+		return this.enqueueWrite(() => this.applySwipeToFile(deck, card, direction));
+	}
+
+	private async applySwipeToFile(
 		deck: DeckConfig,
 		card: TriageCard,
 		direction: SwipeDirection
 	): Promise<SwipeUndoEntry> {
 		const abstract = this.app.vault.getAbstractFileByPath(card.filePath);
-		if (!(abstract instanceof TFile)) {
+		const scannedFile = this.cardFiles.get(card);
+		if (!(abstract instanceof TFile) || (scannedFile && abstract !== scannedFile)) {
 			throw new StaleDeckError(
 				"missing-file",
 				`Source note no longer exists at "${card.filePath}".`
 			);
 		}
 
-		if (deck.mode === "cards") {
-			return this.applyDigestCardSwipe(deck, card, abstract, direction);
-		}
-		return this.applyNoteCardSwipe(deck, card, abstract, direction);
+		const entry = deck.mode === "cards"
+			? await this.applyDigestCardSwipe(deck, card, abstract, direction)
+			: await this.applyNoteCardSwipe(deck, card, abstract, direction);
+		this.undoFiles.set(entry, abstract);
+		return entry;
 	}
 
 	private async applyDigestCardSwipe(
@@ -263,55 +395,40 @@ export class SwipeTriageVaultService {
 		direction: SwipeDirection
 	): Promise<SwipeUndoEntry> {
 		const dirConfig = deck.directions[direction];
-		const verdictValue =
-			dirConfig.verdict.trim() || dirConfig.label.toLowerCase();
+		if (dirConfig.action === "move" || dirConfig.action === "trash") {
+			throw new Error("Move and trash actions require a one-note-per-card deck.");
+		}
+		const sink = this.getSwipeSink(file, dirConfig);
+		const verdictValue = dirConfig.verdict.trim() || dirConfig.label.toLowerCase();
+		this.validateSwipeVerdict(deck, verdictValue);
 
 		let previousVerdict = card.verdict;
-		let remainingPendingCount = 1;
+		let previousVerdictLine: string | undefined;
+		let statusPatch: DigestStatusPatch | undefined;
 
 		await this.app.vault.process(file, (content) => {
-			const result = updateCardVerdictInContent(
-				content,
-				card,
-				verdictValue,
-				deck
-			);
+			const result = updateCardVerdictInContent(content, card, verdictValue, deck);
+			if (result.previousVerdict && result.previousVerdict.toLowerCase() !== deck.pendingValue.trim().toLowerCase()) {
+				throw new StaleDeckError("card-ambiguous", "The card verdict changed externally.");
+			}
 			previousVerdict = result.previousVerdict;
-			remainingPendingCount = result.remainingPendingCount;
+			previousVerdictLine = result.previousLineText;
+			if (result.remainingPendingCount === 0 && deck.reviewedStatus.trim()) {
+				const reviewed = markDigestReviewed(result.updatedContent, deck.reviewedStatus.trim());
+				statusPatch = reviewed.patch;
+				return reviewed.content;
+			}
 			return result.updatedContent;
 		});
 
-		let changedFileStatus = false;
-		let hadPreviousFileStatus = false;
-		let previousFileStatus: string | null = null;
-
 		try {
-			if (remainingPendingCount === 0 && deck.reviewedStatus.trim()) {
-				const nextStatus = deck.reviewedStatus.trim();
-				await this.app.fileManager.processFrontMatter(
-					file,
-					(fm: Record<string, unknown>) => {
-						const hasStatus = "status" in fm && fm.status !== undefined;
-						const current = fm.status;
-						if (!hasStatus || current === "new" || current === "active") {
-							changedFileStatus = true;
-							hadPreviousFileStatus = hasStatus;
-							previousFileStatus =
-								typeof current === "string" ? current : null;
-							fm.status = nextStatus;
-						}
-					}
-				);
-			}
-
 			let appendedSinkNotePath: string | null = null;
 			let appendedSinkHeading: string | null = null;
 			let appendedSinkLine: string | null = null;
 			let createdSinkSection = false;
 
-			if (dirConfig.action === "append-note" && dirConfig.targetNote?.trim()) {
-				const sinkPath = sinkNotePath(dirConfig.targetNote);
-				const heading = dirConfig.targetHeading?.trim() || "## Saved items";
+			if (sink) {
+				const { path: sinkPath, heading } = sink;
 				const entryLine = formatSinkEntry(card);
 				const res = await this.appendToSinkNote(sinkPath, heading, entryLine);
 				if (!res.alreadyPresent) {
@@ -330,43 +447,28 @@ export class SwipeTriageVaultService {
 				card: { ...card, verdict: previousVerdict },
 				previousVerdict,
 				hadPreviousVerdictProp: true,
+				previousVerdictLine,
 				movedToPath: null,
 				appendedSinkNotePath,
 				appendedSinkHeading,
 				appendedSinkLine,
 				createdSinkSection,
-				changedFileStatus,
-				hadPreviousFileStatus,
-				previousFileStatus,
+				statusPatch,
+				writtenVerdict: verdictValue,
 				trashed: false,
 			};
 		} catch (err) {
-			// Roll back frontmatter status and card verdict so the card stays cleanly pending
-			if (changedFileStatus) {
-				try {
-					await this.app.fileManager.processFrontMatter(
-						file,
-						(fm: Record<string, unknown>) => {
-							if (hadPreviousFileStatus) {
-								fm.status = previousFileStatus;
-							} else {
-								delete fm.status;
-							}
-						}
-					);
-				} catch {
-					// Best-effort rollback
-				}
-			}
+
 			try {
 				await this.app.vault.process(file, (content) => {
 					const res = updateCardVerdictInContent(
 						content,
 						card,
 						previousVerdict,
-						deck
+						deck,
+						{ restoreLineText: previousVerdictLine, expectedVerdict: verdictValue }
 					);
-					return res.updatedContent;
+					return restoreReviewedStatus(res.updatedContent, statusPatch);
 				});
 			} catch {
 				// Best-effort rollback
@@ -384,24 +486,57 @@ export class SwipeTriageVaultService {
 		const dirConfig = deck.directions[direction];
 		const verdictField = deck.verdictField.trim() || "verdict";
 
+		const sink = this.getSwipeSink(file, dirConfig);
+		let destFolder: string | undefined;
 		const verdictValue = noteVerdictValue(dirConfig);
+		if (dirConfig.action === "move") {
+			const targetFolder = dirConfig.targetFolder?.trim();
+			if (!targetFolder || targetFolder.split(/[\\/]/).includes("..")) {
+				throw new Error(`Direction "${dirConfig.label}" uses move without a valid destination folder.`);
+			}
+			destFolder = normalizePath(targetFolder);
+			if (destFolder === file.parent?.path && !verdictValue) {
+				throw new Error("This move leaves the note in its current folder without a verdict.");
+			}
+		}
+		if (verdictValue || dirConfig.action !== "move") {
+			this.validateSwipeVerdict(deck, verdictValue);
+		}
+		const assertPending = (fm: Record<string, unknown>) => {
+			const key = findFrontmatterKey(fm, verdictField);
+			const value = key === undefined ? null : fm[key];
+			const normalized = typeof value === "string"
+				? value.trim().toLowerCase()
+				: typeof value === "number" || typeof value === "boolean"
+					? String(value)
+					: null;
+			if (value != null && normalized !== "" && normalized !== deck.pendingValue.trim().toLowerCase()) {
+				throw new StaleDeckError("card-ambiguous", "The note verdict changed externally.");
+			}
+		};
+		if (!verdictValue) {
+			assertPending(readFrontmatter(await this.app.vault.read(file)) ?? {});
+		}
+
+		if (destFolder !== undefined) await this.ensureFolderExists(destFolder);
+
 		let wroteVerdict = false;
 		let hadPreviousVerdictProp = false;
-		let previousVerdict: string | undefined;
+		let previousVerdictProp: unknown;
+		let actualVerdictKey = verdictField;
 
 		if (verdictValue) {
 			await this.app.fileManager.processFrontMatter(
 				file,
 				(fm: Record<string, unknown>) => {
-					if (verdictField in fm) {
+					assertPending(fm);
+					const existingKey = findFrontmatterKey(fm, verdictField);
+					if (existingKey !== undefined) {
+						actualVerdictKey = existingKey;
 						hadPreviousVerdictProp = true;
-						const prev = fm[verdictField];
-						previousVerdict =
-							typeof prev === "string" || typeof prev === "number"
-								? String(prev)
-								: undefined;
+						previousVerdictProp = fm[existingKey];
 					}
-					fm[verdictField] = verdictValue;
+					fm[actualVerdictKey] = verdictValue;
 					wroteVerdict = true;
 				}
 			);
@@ -414,9 +549,8 @@ export class SwipeTriageVaultService {
 		let movedToPath: string | null = null;
 
 		try {
-			if (dirConfig.action === "append-note" && dirConfig.targetNote?.trim()) {
-				const sinkPath = sinkNotePath(dirConfig.targetNote);
-				const heading = dirConfig.targetHeading?.trim() || "## Saved items";
+			if (sink) {
+				const { path: sinkPath, heading } = sink;
 				const entryLine = formatSinkEntry(card);
 				const res = await this.appendToSinkNote(sinkPath, heading, entryLine);
 				if (!res.alreadyPresent) {
@@ -427,13 +561,17 @@ export class SwipeTriageVaultService {
 				}
 			}
 
-			if (dirConfig.action === "move" && dirConfig.targetFolder?.trim()) {
-				const destFolder = normalizePath(dirConfig.targetFolder.trim());
-				await this.ensureFolderExists(destFolder);
-				const destPath = this.resolveUniqueFilePath(destFolder, file.name);
-				if (destPath !== file.path) {
-					await this.app.fileManager.renameFile(file, destPath);
-					movedToPath = destPath;
+			if (destFolder !== undefined) {
+				const currentFolder = file.parent?.isRoot()
+					? ""
+					: (file.parent?.path ?? "");
+				// Already in the destination: don't rename it to "name-2.md" against itself
+				if (normalizePath(currentFolder) !== destFolder) {
+					const destPath = this.resolveUniqueFilePath(destFolder, file.name);
+					if (destPath !== file.path) {
+						await this.app.fileManager.renameFile(file, destPath);
+						movedToPath = destPath;
+					}
 				}
 			}
 
@@ -443,18 +581,16 @@ export class SwipeTriageVaultService {
 				direction,
 				directionConfig: dirConfig,
 				card,
-				previousVerdict,
+				previousVerdictProp,
 				hadPreviousVerdictProp,
+				actualVerdictKey,
+				writtenVerdict: verdictValue || undefined,
 				movedToPath,
 				appendedSinkNotePath,
 				appendedSinkHeading,
 				appendedSinkLine,
 				createdSinkSection,
-				changedFileStatus: false,
-				hadPreviousFileStatus: false,
-				previousFileStatus: null,
 				trashed: false,
-				// Trash is deferred to commitPendingTrash so Undo can still restore the note
 				pendingTrash: dirConfig.action === "trash",
 			};
 		} catch (err) {
@@ -480,10 +616,11 @@ export class SwipeTriageVaultService {
 					await this.app.fileManager.processFrontMatter(
 						file,
 						(fm: Record<string, unknown>) => {
+							if (fm[actualVerdictKey] !== verdictValue) return;
 							if (hadPreviousVerdictProp) {
-								fm[verdictField] = previousVerdict ?? "";
+								fm[actualVerdictKey] = previousVerdictProp;
 							} else {
-								delete fm[verdictField];
+								delete fm[actualVerdictKey];
 							}
 						}
 					);
@@ -495,91 +632,126 @@ export class SwipeTriageVaultService {
 		}
 	}
 
-	/**
-	 * Trashes notes whose trash swipes are still pending. Until this runs, a trash
-	 * swipe only writes the verdict, so the note leaves the deck but Undo can bring it back.
-	 * ponytail: if Obsidian quits before this runs, the note stays with its trash
-	 * verdict (out of the deck, never lost); add a startup sweep if that matters.
-	 */
-	async commitPendingTrash(entries: readonly UndoEntry[]): Promise<number> {
-		let count = 0;
-		for (const entry of entries) {
-			if (entry.kind !== "swipe" || !entry.pendingTrash) continue;
-			entry.pendingTrash = false;
-			const file = this.app.vault.getAbstractFileByPath(entry.card.filePath);
-			if (!(file instanceof TFile)) continue;
-			await this.app.fileManager.trashFile(file);
-			entry.trashed = true;
-			count++;
-		}
-		return count;
+	/** Finalizes trash swipes whose original files still have the written verdict. */
+	commitPendingTrash(entries: readonly UndoEntry[]): Promise<number> {
+		return this.enqueueWrite(async () => {
+			let count = 0;
+			const failures: unknown[] = [];
+			for (const entry of entries) {
+				if (entry.kind !== "swipe" || !entry.pendingTrash) continue;
+				const file = this.undoFiles.get(entry);
+				if (!file || this.app.vault.getAbstractFileByPath(entry.card.filePath) !== file) {
+					entry.pendingTrash = false;
+					continue;
+				}
+				try {
+					const fm = readFrontmatter(await this.app.vault.read(file));
+					const key = fm && findFrontmatterKey(fm, entry.actualVerdictKey ?? entry.deck.verdictField.trim());
+					if (fm && key && fm[key] === entry.writtenVerdict &&
+						this.app.vault.getAbstractFileByPath(entry.card.filePath) === file) {
+						await this.app.fileManager.trashFile(file);
+						entry.trashed = true;
+						count++;
+					}
+					entry.pendingTrash = false;
+				} catch (err) {
+					failures.push(err);
+				}
+			}
+			if (failures.length > 0) throw failures[0];
+			return count;
+		});
 	}
 
 	/**
 	 * Reverses a previous swipe (returns false if the file was trashed and cannot
 	 * be restored programmatically).
 	 */
-	async undoSwipe(entry: SwipeUndoEntry): Promise<boolean> {
+	undoSwipe(entry: SwipeUndoEntry): Promise<boolean> {
+		return this.enqueueWrite(() => this.undoSwipeOnFile(entry));
+	}
+
+	private async undoSwipeOnFile(entry: SwipeUndoEntry): Promise<boolean> {
 		if (entry.trashed) {
 			return false;
 		}
 
 		const currentPath = entry.movedToPath ?? entry.card.filePath;
 		const abstract = this.app.vault.getAbstractFileByPath(currentPath);
-		if (!(abstract instanceof TFile)) {
+		const expectedFile = this.undoFiles.get(entry);
+		if (!(abstract instanceof TFile) || (expectedFile && abstract !== expectedFile)) {
 			throw new StaleDeckError(
 				"missing-file",
 				`Note not found for undo at "${currentPath}".`
 			);
 		}
 
-		if (entry.deck.mode === "cards") {
+		if (entry.deck.mode === "cards" && entry.writtenVerdict !== undefined) {
 			const prevVal = entry.previousVerdict ?? entry.deck.pendingValue;
 			await this.app.vault.process(abstract, (content) => {
 				const res = updateCardVerdictInContent(
 					content,
 					entry.card,
 					prevVal,
-					entry.deck
+					entry.deck,
+					{ restoreLineText: entry.previousVerdictLine, expectedVerdict: entry.writtenVerdict }
 				);
-				return res.updatedContent;
+				return restoreReviewedStatus(res.updatedContent, entry.statusPatch);
 			});
-
-			if (entry.changedFileStatus) {
-				await this.app.fileManager.processFrontMatter(
-					abstract,
-					(fm: Record<string, unknown>) => {
-						if (entry.hadPreviousFileStatus) {
-							fm.status = entry.previousFileStatus;
-						} else {
-							delete fm.status;
-						}
-					}
-				);
+			entry.writtenVerdict = undefined;
+		} else if (entry.deck.mode === "notes") {
+			const verdictField = entry.actualVerdictKey ?? (entry.deck.verdictField.trim() || "verdict");
+			const assertWrittenVerdict = (fm: Record<string, unknown>) => {
+				const key = findFrontmatterKey(fm, verdictField);
+				if (key === undefined || fm[key] !== entry.writtenVerdict) {
+					throw new StaleDeckError("card-ambiguous", "The note verdict changed externally.");
+				}
+				return key;
+			};
+			if (entry.movedToPath && entry.writtenVerdict !== undefined) {
+				assertWrittenVerdict(readFrontmatter(await this.app.vault.read(abstract)) ?? {});
 			}
-		} else {
 			if (entry.movedToPath && entry.movedToPath !== entry.card.filePath) {
 				const parentSlash = entry.card.filePath.lastIndexOf("/");
-				if (parentSlash > 0) {
-					await this.ensureFolderExists(
-						entry.card.filePath.slice(0, parentSlash)
-					);
+				const parentDir =
+					parentSlash > 0 ? entry.card.filePath.slice(0, parentSlash) : "";
+				if (parentDir) {
+					await this.ensureFolderExists(parentDir);
 				}
-				await this.app.fileManager.renameFile(abstract, entry.card.filePath);
+				let restorePath = entry.card.filePath;
+				if (this.app.vault.getAbstractFileByPath(restorePath)) {
+					const fileName =
+						parentSlash >= 0
+							? entry.card.filePath.slice(parentSlash + 1)
+							: entry.card.filePath;
+					restorePath = this.resolveUniqueFilePath(parentDir, fileName);
+				}
+				await this.app.fileManager.renameFile(abstract, restorePath);
+				entry.movedToPath = null;
+				if (restorePath !== entry.card.filePath) {
+					entry.card = {
+						...entry.card,
+						id: `note::${restorePath}`,
+						filePath: restorePath,
+						fileName: abstract.name,
+						fileBasename: abstract.basename,
+					};
+				}
 			}
 
-			const verdictField = entry.deck.verdictField.trim() || "verdict";
-			if (noteVerdictValue(entry.directionConfig)) {
+			if (entry.writtenVerdict !== undefined) {
 				await this.app.fileManager.processFrontMatter(
 					abstract,
 					(fm: Record<string, unknown>) => {
+						const key = assertWrittenVerdict(fm);
 						if (entry.hadPreviousVerdictProp) {
-							fm[verdictField] = entry.previousVerdict ?? "";
+							fm[key] = entry.previousVerdictProp;
 						} else {
-							delete fm[verdictField];
+							delete fm[key];
 						}
 					}
 				);
+				entry.writtenVerdict = undefined;
 			}
 		}
 
@@ -601,6 +773,8 @@ export class SwipeTriageVaultService {
 			}
 		}
 
+		entry.pendingTrash = false;
+		this.cardFiles.set(entry.card, abstract);
 		return true;
 	}
 
@@ -623,14 +797,16 @@ export class SwipeTriageVaultService {
 			: DECK_CONFIG_FILENAME;
 		const content = generateDeckFileMarkdown(deck);
 		const existing = this.app.vault.getAbstractFileByPath(deckPath);
+		let file: TFile;
 		if (existing instanceof TFile) {
-			if (!overwrite) {
-				throw new DeckAlreadyExistsError(existing.path);
-			}
+			if (!overwrite) throw new DeckAlreadyExistsError(existing.path);
 			await this.app.vault.process(existing, () => content);
-			return existing;
+			file = existing;
+		} else {
+			file = await this.app.vault.create(deckPath, content);
 		}
-		return this.app.vault.create(deckPath, content);
+		this.freshDeckFiles.set(file, { ...deck, source: "deck-file", deckFilePath: file.path });
+		return file;
 	}
 
 	/**
@@ -645,6 +821,9 @@ export class SwipeTriageVaultService {
 		includeSamples = true,
 		overwriteDeckFile = false
 	): Promise<DeckConfig> {
+		if (folderPath.split(/[\\/]/).includes("..")) {
+			throw new Error("The deck folder must be inside the vault.");
+		}
 		const cleanedFolder = normalizePath(
 			folderPath.trim().replace(/^\/+|\/+$/g, "")
 		);
@@ -683,6 +862,7 @@ export class SwipeTriageVaultService {
 		}
 
 		const deckFile = await this.writeDeckFile(deck, overwriteDeckFile);
+		const createdDeck: DeckConfig = { ...deck, source: "deck-file", deckFilePath: deckFile.path };
 
 		if (includeSamples) {
 			const today = formatLocalDate();
@@ -697,11 +877,7 @@ export class SwipeTriageVaultService {
 			}
 		}
 
-		return {
-			...deck,
-			source: "deck-file",
-			deckFilePath: deckFile.path,
-		};
+		return createdDeck;
 	}
 
 	async openCardSourceNote(card: TriageCard): Promise<void> {
@@ -727,6 +903,29 @@ export class SwipeTriageVaultService {
 		}
 		const leaf = this.app.workspace.getLeaf("tab");
 		await leaf.openFile(file);
+	}
+
+	private getSwipeSink(file: TFile, cfg: DirectionConfig): { path: string; heading: string } | undefined {
+		if (cfg.action !== "append-note") return;
+		const target = cfg.targetNote?.trim();
+		const heading = cfg.targetHeading?.trim() || "## Saved items";
+		if (!target || target.split(/[\\/]/).includes("..") || normalizePath(target) === "/") {
+			throw new Error(`Direction "${cfg.label}" uses append-note without a valid target note.`);
+		}
+		const path = sinkNotePath(target);
+		if (path.toLowerCase() === file.path.toLowerCase() || this.app.vault.getAbstractFileByPath(path) instanceof TFolder) {
+			throw new Error(`Cannot append to "${path}". Choose a different Markdown note.`);
+		}
+		if (!/^#{1,6}[ \t]+[^\r\n]+$/.test(heading)) {
+			throw new Error("The saved note section must be a Markdown heading on one line.");
+		}
+		return { path, heading };
+	}
+
+	private validateSwipeVerdict(deck: DeckConfig, verdict: string): void {
+		if (!verdict || verdict.toLowerCase() === deck.pendingValue.trim().toLowerCase()) {
+			throw new Error("The swipe verdict must differ from the pending value.");
+		}
 	}
 
 	private buildSinkNoteContent(
@@ -807,14 +1006,20 @@ export class SwipeTriageVaultService {
 		for (const seg of segments) {
 			current = current ? `${current}/${seg}` : seg;
 			const existing = this.app.vault.getAbstractFileByPath(current);
-			if (!existing) {
+			if (existing instanceof TFolder) continue;
+			if (existing) throw new Error(`A file already exists at "${current}".`);
+			try {
 				await this.app.vault.createFolder(current);
+			} catch (err) {
+				if (!(this.app.vault.getAbstractFileByPath(current) instanceof TFolder)) throw err;
 			}
 		}
 	}
 
 	private resolveUniqueFilePath(destFolder: string, fileName: string): string {
-		const candidate = normalizePath(`${destFolder}/${fileName}`);
+		const join = (name: string) =>
+			destFolder ? normalizePath(`${destFolder}/${name}`) : normalizePath(name);
+		const candidate = join(fileName);
 		if (!this.app.vault.getAbstractFileByPath(candidate)) {
 			return candidate;
 		}
@@ -822,13 +1027,12 @@ export class SwipeTriageVaultService {
 		const base = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
 		const ext = dotIdx > 0 ? fileName.slice(dotIdx) : "";
 		let counter = 2;
-		while (counter < 1000) {
-			const numbered = normalizePath(`${destFolder}/${base}-${counter}${ext}`);
+		while (true) {
+			const numbered = join(`${base}-${counter}${ext}`);
 			if (!this.app.vault.getAbstractFileByPath(numbered)) {
 				return numbered;
 			}
 			counter++;
 		}
-		return normalizePath(`${destFolder}/${base}-${Date.now()}${ext}`);
 	}
 }

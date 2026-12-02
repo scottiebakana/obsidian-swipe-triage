@@ -63,8 +63,12 @@ On the next run, your AI script reads recent `**Verdict:**` lines (`more-like-th
 | **Up** (e.g. Archive / Tried / Read) | Swipe up | `↑` or `W` |
 | **Down** (e.g. Someday / Meh / Later) | Swipe down | `↓` or `S` |
 | **Skip** (move to end of queue) | Tap Skip | `Space` |
-| **Undo** (reverts verdicts, moves & saved lines*) | Tap Undo | `Cmd/Ctrl + Z` |
+| **Undo** (reverts verdicts, moves & saved lines*) | Tap Undo | `Cmd/Ctrl + Z` or `Z` |
 | **Open source note** | Tap note icon | `O` |
+| **Open external source URL** | Tap footer link | `V` |
+| **Toggle "How to try it" steps** | Tap drawer | `E` |
+| **Refresh deck** | ⋯ → Refresh deck | `R` |
+| **Keyboard shortcuts** | ⋯ → Keyboard shortcuts | `?` |
 
 *\*A `trash` swipe only marks the note at first. The file goes to Obsidian's trash when you switch decks or close the Swipe Triage view, so Undo works until then. After that, restore it from your trash folder.*
 
@@ -94,7 +98,7 @@ heading_level: 2
 verdict_field: "Verdict"
 pending_value: "pending"
 reviewed_status: "reviewed"
-default_sort: newest # "newest" or "score"
+default_sort: newest # "newest", "oldest", or "score"
 exclude_pattern: "(?:^_index\\.md$|^README\\.md$|week-)"
 directions:
   left:

@@ -15,6 +15,7 @@ import {
 	parseNoteCard,
 	removeSinkEntry,
 	sortCards,
+	stripMarkdownForPreview,
 	updateCardVerdictInContent,
 } from "../src/parser.ts";
 import { createDeckFromPreset } from "../src/presets.ts";
@@ -385,4 +386,126 @@ test("_deck.md targets cannot escape the vault and dates use the local day", () 
 	const lateEvening = new Date(2026, 10, 22, 23, 30).getTime();
 	assert.equal(formatLocalDate(lateEvening), "2026-11-22");
 	assert.equal(formatLocalDate(0), "");
+});
+
+test("parseDigestFile accepts **Field**: (colon outside bold), Wikipedia paren URLs, and lossless round-trip", () => {
+	const deck = createDeckFromPreset("ai-digest", "AI-Digest");
+	const md = [
+		"## 1. Rust memory model",
+		"",
+		"**Score**: 8.8",
+		"",
+		"**What it is**: Ownership and borrowing without a GC.",
+		"",
+		"**Why it matters**: Eliminates data races at compile time.",
+		"",
+		"**Effort**: 20 minutes",
+		"",
+		"**Verdict**: pending",
+		"",
+		"**Source**: [Rust on Wikipedia](https://en.wikipedia.org/wiki/Rust_(programming_language)) _(via wiki)_",
+		"",
+	].join("\n");
+
+	const parsed = parseDigestFile(md, "AI-Digest/rust.md", "rust.md", deck);
+	assert.equal(parsed.totalCount, 1);
+	const card = parsed.cards[0];
+	assert.equal(card.score, 8.8);
+	assert.equal(card.whatItIs, "Ownership and borrowing without a GC.");
+	assert.equal(card.whyItMatters, "Eliminates data races at compile time.");
+	assert.equal(card.effort, "20 minutes");
+	assert.equal(
+		card.sourceUrl,
+		"https://en.wikipedia.org/wiki/Rust_(programming_language)"
+	);
+	assert.equal(card.sourceVia, "wiki");
+
+	const updated = updateCardVerdictInContent(md, card, "more-like-this", deck);
+	assert.ok(updated.updatedContent.includes("**Verdict**: more-like-this\n"));
+
+	const reverted = updateCardVerdictInContent(
+		updated.updatedContent,
+		card,
+		"pending",
+		deck
+	);
+	assert.equal(reverted.updatedContent, md);
+});
+
+test("sortCards supports oldest-first FIFO ordering, _deck.md default_sort: oldest, and stripMarkdownForPreview", () => {
+	const deck = parseDeckConfigFromFrontmatter(
+		{
+			"swipe-triage": true,
+			mode: "notes",
+			default_sort: "oldest",
+		},
+		"Inbox",
+		"Inbox/_deck.md"
+	);
+	assert.equal(deck?.defaultSort, "oldest");
+
+	const base = createDeckFromPreset("inbox", "Inbox");
+	const makeCard = (title: string, date: string) =>
+		parseNoteCard(
+			`---\ntitle: ${title}\n${date ? `date: ${date}\n` : ""}---\nBody`,
+			{ title, ...(date ? { date } : {}) },
+			`Inbox/${title}.md`,
+			`${title}.md`,
+			title,
+			0,
+			base
+		)!;
+
+	const cNew = makeCard("Newer", "2026-11-25");
+	const cOld = makeCard("Older", "2026-11-01");
+	const cUndated = makeCard("Undated", "");
+
+	const oldest = sortCards([cNew, cUndated, cOld], "oldest");
+	assert.deepEqual(
+		oldest.map((c) => c.title),
+		["Older", "Newer", "Undated"]
+	);
+
+	const cleaned = stripMarkdownForPreview(
+		"## Heading\n\nUse `sqlite-vec` with **bold** and [[Notes/Ref|Reference]] plus [site](https://example.com)."
+	);
+	assert.equal(
+		cleaned,
+		"Heading Use sqlite-vec with bold and Reference plus site."
+	);
+});
+
+test("mixed-case deck keys work at the vault root and invalid dates fall back cleanly", () => {
+	const deck = parseDeckConfigFromFrontmatter({
+		"SWIPE-TRIAGE": true,
+		"DEFAULT_SORT": "OLDEST",
+		Directions: { RIGHT: { Verdict: "done", Action: "MOVE" } },
+	}, "", "_deck.md")!;
+	assert.equal(deck.defaultSort, "oldest");
+	assert.equal(deck.directions.right.targetFolder, "Keep");
+	assert.equal(deck.directions.right.verdict, "done");
+	assert.equal(deck.directions.right.action, "move");
+
+	const dated = parseNoteCard("", { Date: "2025-02-29" }, "fallback.md", "fallback.md", "fallback", 0, deck)!;
+	const valid = parseNoteCard("", { CREATED: "2024-02-29" }, "valid.md", "valid.md", "valid", 0, deck)!;
+	assert.equal(dated.date, "");
+	assert.equal(valid.date, "2024-02-29");
+	assert.deepEqual(sortCards([dated, valid], "oldest"), [valid, dated]);
+	assert.equal(formatLocalDate(9e18), "");
+});
+
+test("custom verdict labels and mixed newline styles change only the value", () => {
+	const deck = {
+		headingLevel: 2 as const,
+		verdictField: "Review *now*",
+		pendingValue: "pending",
+	};
+	const original = "\uFEFF## Card\r\n  **REVIEW *NOW***:Pending\t\rBody\nLast line";
+	const [card] = parseDigestFile(original, "note.md", "note.md", deck).pendingCards;
+	const result = updateCardVerdictInContent(original, card, "done", deck);
+	assert.equal(result.updatedContent, original.replace("Pending", "done"));
+	assert.equal(updateCardVerdictInContent(result.updatedContent, card, result.previousVerdict, deck, {
+		restoreLineText: result.previousLineText,
+	}).updatedContent, original);
+	assert.throws(() => updateCardVerdictInContent(original, card, "done\n## another heading", deck));
 });

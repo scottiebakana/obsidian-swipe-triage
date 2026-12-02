@@ -168,8 +168,6 @@ test("digest undo deletes frontmatter status when the digest originally had no s
 
 	const afterSwipe = fake.readRaw("AI-Digest/no-status-2026-11-22.md") ?? "";
 	assert.ok(afterSwipe.includes("status: reviewed"));
-	assert.equal(undoEntry.changedFileStatus, true);
-	assert.equal(undoEntry.hadPreviousFileStatus, false);
 
 	await service.undoSwipe(undoEntry);
 	const afterUndo = fake.readRaw("AI-Digest/no-status-2026-11-22.md") ?? "";
@@ -314,6 +312,202 @@ test("notes-mode sink target without .md gets the extension, and a blank verdict
 	assert.equal((await service.scanDeck(deck)).pendingCards.length, 1);
 });
 
+test("notes-mode verdict updates preserve existing frontmatter key casing without creating duplicates", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("reading-queue", "Reading");
+
+	fake.seedFile(
+		"Reading/note.md",
+		"---\ntitle: Cased\nVerdict: pending\n---\n\nBody.\n"
+	);
+
+	const scan = await service.scanDeck(deck);
+	assert.equal(scan.pendingCards.length, 1);
+
+	const undoEntry = await service.applySwipe(deck, scan.pendingCards[0], "down");
+	const afterSwipe = fake.readRaw("Reading/note.md") ?? "";
+	assert.match(afterSwipe, /Verdict: later/);
+	assert.doesNotMatch(afterSwipe, /\nverdict:/);
+
+	await service.undoSwipe(undoEntry);
+	const afterUndo = fake.readRaw("Reading/note.md") ?? "";
+	assert.match(afterUndo, /Verdict: pending/);
+	assert.doesNotMatch(afterUndo, /\nverdict:/);
+});
+
+test("misconfigured move or append-note throws before mutating the note", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("inbox", "Triage-Inbox");
+	deck.directions.right.targetFolder = "";
+
+	const initial = "---\ntitle: Safe\n---\n\nKeep me intact.\n";
+	fake.seedFile("Triage-Inbox/safe.md", initial);
+	const scan = await service.scanDeck(deck);
+
+	await assert.rejects(
+		() => service.applySwipe(deck, scan.pendingCards[0], "right"),
+		/without a valid destination folder/
+	);
+	assert.equal(fake.readRaw("Triage-Inbox/safe.md"), initial);
+});
+
+test("undoing a move avoids overwriting when a new file arrived at the original path", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("inbox", "Triage-Inbox");
+
+	fake.seedFile("Triage-Inbox/idea.md", "---\ntitle: Original\n---\n\nOld.\n");
+	const scan = await service.scanDeck(deck);
+	const undoEntry = await service.applySwipe(deck, scan.pendingCards[0], "right");
+
+	// A brand-new note with the same filename is dropped into the inbox
+	fake.seedFile("Triage-Inbox/idea.md", "---\ntitle: Brand new\n---\n\nNew.\n");
+
+	const restored = await service.undoSwipe(undoEntry);
+	assert.equal(restored, true);
+	assert.match(fake.readRaw("Triage-Inbox/idea.md") ?? "", /Brand new/);
+	assert.match(fake.readRaw("Triage-Inbox/idea-2.md") ?? "", /Original/);
+	assert.equal(undoEntry.card.filePath, "Triage-Inbox/idea-2.md");
+});
+
+test("getExistingSinkNotePaths lists existing configured sink notes once", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("ai-digest", "AI-Digest");
+
+	assert.deepEqual(service.getExistingSinkNotePaths(deck), []);
+	fake.seedFile("AI-Digest/saved.md", "# Saved\n");
+	assert.deepEqual(service.getExistingSinkNotePaths(deck), [
+		"AI-Digest/saved.md",
+	]);
+});
+
+test("final digest verdict and undo preserve all unrelated CRLF YAML and body bytes", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("ai-digest", "Digest");
+	const path = "Digest/lossless.md";
+	const initial = [
+		"\uFEFF---",
+		"# Preserve this comment",
+		"detail: |",
+		"  ---",
+		"  A delimiter inside a YAML scalar",
+		'"Status": new  # preserve inline comment',
+		'title: "Québec"',
+		"...",
+		"",
+		"## 1. Card",
+		"",
+		"  **verdict**:PeNdInG\t ",
+		"Body with no trailing newline",
+	].join("\r\n");
+	fake.seedFile(path, initial);
+	const [card] = (await service.scanDeck(deck)).pendingCards;
+
+	const undo = await service.applySwipe(deck, card, "left");
+	assert.equal(
+		fake.readRaw(path),
+		initial.replace("new  #", "reviewed  #").replace("PeNdInG", deck.directions.left.verdict)
+	);
+	await service.undoSwipe(undo);
+	assert.equal(fake.readRaw(path), initial);
+
+	const laterUndo = await service.applySwipe(deck, card, "left");
+	const after = fake.readRaw(path)!;
+	fake.seedFile(path, after.replace("Québec", "Montréal"));
+	await service.undoSwipe(laterUndo);
+	assert.equal(fake.readRaw(path), initial.replace("Québec", "Montréal"));
+});
+
+test("last card undo removes generated frontmatter and respects external verdict edits", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("ai-digest", "Digest");
+	const path = "Digest/no-yaml.md";
+	const initial = "## Card\r\n\r\n**Verdict**:\t";
+	fake.seedFile(path, initial);
+	const [card] = (await service.scanDeck(deck)).pendingCards;
+	const undo = await service.applySwipe(deck, card, "left");
+	assert.match(fake.readRaw(path)!, /^---\r\nstatus: reviewed\r\n---\r\n/);
+	await service.undoSwipe(undo);
+	assert.equal(fake.readRaw(path), initial);
+
+	const laterUndo = await service.applySwipe(deck, card, "left");
+	const edited = fake.readRaw(path)!.replace("Verdict**:\tno", "Verdict**:\texternal");
+	fake.seedFile(path, edited);
+	await assert.rejects(() => service.undoSwipe(laterUndo), /verdict changed externally/);
+	assert.equal(fake.readRaw(path), edited);
+});
+
+test("append validation leaves the source untouched for traversal, self-targets, folders and bad headings", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("inbox", "Inbox");
+	const path = "Inbox/item.md";
+	const initial = "---\r\nVerdict: pending\r\n---\r\nBody";
+	fake.seedFile(path, initial);
+	fake.seedFile("Saved.md/folder-child.md", "folder collision");
+	const [card] = (await service.scanDeck(deck)).pendingCards;
+
+	for (const [target, heading] of [
+		["", "## Saved"],
+		["../Saved", "## Saved"],
+		["Inbox/Item", "## Saved"],
+		["Saved.md", "## Saved"],
+		["Other", "Not a heading"],
+	]) {
+		Object.assign(deck.directions.right, {
+			action: "append-note",
+			targetNote: target,
+			targetHeading: heading,
+		});
+		await assert.rejects(() => service.applySwipe(deck, card, "right"));
+		assert.equal(fake.readRaw(path), initial);
+	}
+});
+
+test("a replacement note is left untouched by stale swipes and move undo", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("inbox", "Inbox");
+	const path = "Inbox/item.md";
+	const direction = "right";
+	fake.seedFile(path, "Original");
+	const [card] = (await service.scanDeck(deck)).pendingCards;
+	fake.deleteRaw(path);
+	fake.seedFile(path, "Replacement");
+	await assert.rejects(() => service.applySwipe(deck, card, direction), StaleDeckError);
+	assert.equal(fake.readRaw(path), "Replacement");
+
+	const [replacementCard] = (await service.scanDeck(deck)).pendingCards;
+	const undo = await service.applySwipe(deck, replacementCard, direction);
+	const destination = undo.movedToPath!;
+	fake.deleteRaw(destination);
+	fake.seedFile(destination, "Different note");
+	await assert.rejects(() => service.undoSwipe(undo), StaleDeckError);
+	assert.equal(fake.readRaw(destination), "Different note");
+	assert.equal(fake.readRaw(path), undefined);
+});
+
+test("concurrent swipes on one digest cannot replace an already-written verdict", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("ai-digest", "Digest");
+	const path = "Digest/concurrent.md";
+	fake.seedFile(path, "## Card\n\n**Verdict:** pending\n");
+	const [card] = (await service.scanDeck(deck)).pendingCards;
+	const [first, second] = await Promise.allSettled([
+		service.applySwipe(deck, card, "left"),
+		service.applySwipe(deck, card, "up"),
+	]);
+	assert.equal(first.status, "fulfilled");
+	assert.equal(second.status, "rejected");
+	assert.match(fake.readRaw(path)!, /\*\*Verdict:\*\* no/);
+});
+
 test("trash swipe is deferred: Undo restores the note, commit trashes it", async () => {
 	const fake = new FakeApp();
 	const service = new SwipeTriageVaultService(fake as unknown as App);
@@ -346,4 +540,25 @@ test("trash swipe is deferred: Undo restores the note, commit trashes it", async
 	assert.equal(kept.pendingTrash, false);
 	// Committing twice is a no-op
 	assert.equal(await service.commitPendingTrash([kept]), 0);
+});
+
+test("deferred trash leaves replacement notes and externally changed verdicts alone", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const deck = createDeckFromPreset("inbox", "Inbox");
+	deck.directions.left.action = "trash";
+	deck.directions.left.verdict = "trash";
+	fake.seedFile("Inbox/first.md", "First");
+	fake.seedFile("Inbox/second.md", "Second");
+	const [first, second] = (await service.scanDeck(deck)).pendingCards;
+	const replaced = await service.applySwipe(deck, first, "left");
+	const changed = await service.applySwipe(deck, second, "left");
+
+	fake.deleteRaw(first.filePath);
+	fake.seedFile(first.filePath, "---\nverdict: trash\n---\nReplacement");
+	fake.seedFile(second.filePath, "---\nverdict: pending\n---\nKept");
+	assert.equal(await service.commitPendingTrash([replaced, changed]), 0);
+	assert.deepEqual(fake.trashedPaths, []);
+	assert.match(fake.readRaw(first.filePath)!, /Replacement/);
+	assert.match(fake.readRaw(second.filePath)!, /Kept/);
 });
