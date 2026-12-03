@@ -1,12 +1,87 @@
 # Swipe Triage
 
-Turn any Obsidian folder into a fast, mobile-friendly swipe deck controlled by a single plain-text `_deck.md` note—so both **humans** and **AI agents** (Claude Code, Codex, Cursor, n8n, or Python scripts) can drop items in, swipe through them, and read decisions back.
+Turn any Obsidian folder into a swipe deck for sorting notes on your phone or desktop. Pick a folder, choose what each swipe direction does, and start swiping. Swipe Triage creates any destination folders and saves the setup in a plain-text `_deck.md` file inside that folder, so your decks sync across devices and can also be read or fed by AI tools.
 
 ---
 
-## How It Works (10-Second Example)
+## Getting Started (Phone & Desktop)
 
-Drop an AI-generated digest (or standalone notes) into a folder with a `_deck.md` file:
+You do not need to write YAML or use an AI tool to set up Swipe Triage.
+
+1. Install and enable **Swipe Triage** from *Settings → Community plugins → Browse*.
+2. In your file explorer, **long-press (phone) or right-click (desktop)** the folder you want to sort (such as `Inbox` or `Clippings`) and choose **Set up Swipe Triage here**.
+3. Check the four swipe defaults shown in the preview—or expand **Customize swipe actions** to rename any swipe, pick its color, choose what it does, and tap **Browse** to pick a destination folder or note.
+4. Tap **Set up & open deck**. Swipe Triage creates `_deck.md` and any missing destination folders automatically, then opens your deck so you can swipe your first card.
+
+You can also start from the **Swipe Triage** ribbon action (on desktop, the layers icon in the left ribbon; on mobile, the bottom-right menu when you are not editing a note), from *Settings → Swipe Triage → Set up folder...*, or from the Command Palette (**Swipe Triage: Set up a swipe folder**). On a fresh install, opening Swipe Triage lets you tap **Pick a folder from vault** (including your vault root `/`) or **Create a new folder** with starter sample cards.
+
+### Syncing across desktop and phone
+
+Every deck's setup lives in `_deck.md` inside its folder. When your vault syncs to another device with Swipe Triage installed, your decks show up in the deck switcher if **Auto-discover _deck.md folders** is enabled on that device.
+
+### Changing swipe actions later
+
+You never have to edit `_deck.md` by hand unless you want to (and saving edits in the UI only updates Swipe Triage's own properties, leaving any notes or other properties in `_deck.md` untouched):
+
+- Inside the Swipe Triage view, tap **⋯ → Edit this deck...**
+- In **Settings → Swipe Triage**, tap **Edit** next to any deck.
+- Long-press (phone) or right-click (desktop) a deck folder in the file explorer and choose **Edit Swipe Triage deck**.
+
+---
+
+## What Each Swipe Can Do
+
+Each of the four directions (`→ Right`, `← Left`, `↑ Up`, `↓ Down`) can be configured independently:
+
+| Action | What happens when you swipe |
+| --- | --- |
+| **Move to folder** | Moves the note to any folder in your vault (or a subfolder like `./Keep`). Created automatically if it doesn't exist yet. |
+| **Save link to note** | Appends a `- [ ]` checklist entry to a target note (like `./saved.md` or `Lists/Favorites.md`) under a heading you choose, and marks the card's status. |
+| **Mark status only** | Leaves the note in its folder and records a verdict property (`verdict: later` or `**Verdict:** meh`) so it leaves the pending queue. |
+| **Move to trash** | Marks the note now and moves it to Obsidian's trash when you switch decks or close the view, so Undo still works until then. |
+
+All three starter templates (**Inbox triage**, **Reading queue**, and **AI digest feed**) default to reversible actions so an accidental swipe can always be undone.
+
+---
+
+## Controls
+
+| Action | Touch / Mouse | Keyboard |
+| --- | --- | --- |
+| **Right** (e.g. Keep / Star) | Swipe right or tap button | `→` or `D` |
+| **Left** (e.g. Dismiss / Drop) | Swipe left or tap button | `←` or `A` |
+| **Up** (e.g. Archive / Read) | Swipe up or tap button | `↑` or `W` |
+| **Down** (e.g. Someday / Later) | Swipe down or tap button | `↓` or `S` |
+| **Skip** (send to back of queue) | Tap Skip | `Space` |
+| **Undo** (reverts moves, status & saved links*) | Tap Undo | `Cmd/Ctrl + Z` or `Z` |
+| **Open source note** | Tap note icon | `O` |
+| **Open external link** | Tap footer link | `V` |
+| **Toggle "How to try it" steps** | Tap drawer | `E` |
+| **Refresh deck** | `⋯` → Refresh deck | `R` |
+| **Keyboard shortcuts** | `⋯` → Keyboard shortcuts | `?` |
+
+*\*A `Move to trash` swipe waits to trash the file until you switch decks or close the Swipe Triage view, so Undo works until then. After that, restore it from your trash folder.*
+
+---
+
+## Two Ways to Organize Cards
+
+You can choose the card mode in **Advanced options** when setting up or editing a deck:
+
+- **One note per card (`notes` mode, default):** Each Markdown file in the folder is one card. Good for inboxes, fleeting notes, bookmarks, web clippings, or reading queues.
+- **Multiple `## ` cards per note (`cards` mode):** Each `## ` (or `### `) heading containing a `**Verdict:** pending` line inside a digest note becomes its own card. Swiping updates only that single `**Verdict:**` line in place (preserving line endings and untouched lines byte-for-byte), marks the note's frontmatter `status` as `reviewed` once the last card is triaged, and can optionally append liked items to a saved note.
+
+---
+
+## Optional: Using Swipe Triage with AI Agents & Scripts
+
+If you generate daily reading digests, research feeds, or inbox items with Claude, ChatGPT, Codex, n8n, or Python scripts, Swipe Triage gives you a built-in feedback loop:
+
+1. Open **⋯ → Copy AI prompt** (or run **Swipe Triage: Copy AI prompt for active deck**).
+2. Paste that prompt into your agent or script. It includes your exact folder path, card format, and verdict values so the agent knows what to write and how to read your past swipes back.
+3. Whenever new notes land in the folder, the deck refreshes automatically.
+
+### Example digest card (`cards` mode)
 
 ```markdown
 ## 1. Local semantic search for Markdown folders
@@ -24,70 +99,11 @@ _score 9.0_
 **Source:** [Project repository](https://example.com) _(via selfhosted)_
 ```
 
-**Swipe right (`Keep`)** → Swipe Triage updates only the single `**Verdict:**` line in place (preserving line endings and untouched lines byte-for-byte) and appends a checklist item to `saved.md`:
+Structured fields (`_score X_`, `**What it is:**`, `**Why it matters:**`, `> quote`, `**How to try it:**`, `**Effort:**`, `**Source:**`) are styled automatically, and any extra Markdown renders natively inside the card. Minimal free-form cards work too—only a heading and `**Verdict:** pending` are required.
 
-```diff
-- **Verdict:** pending
-+ **Verdict:** more-like-this
-```
+### Manual `_deck.md` reference (optional)
 
-```markdown
-## Saved items
-
-- [ ] **Local semantic search for Markdown folders** — A local index for searching private Markdown notes offline. ([Source](https://example.com)) _(2026-11-22)_
-```
-
-On the next run, your AI script reads recent `**Verdict:**` lines (`more-like-this`, `tried`, `meh`, `no`) to learn your taste—and when new notes arrive in the folder, the deck refreshes automatically.
-
----
-
-## Features
-
-- **Folder-level `_deck.md` configuration (the core idea):** Put a `_deck.md` note with `swipe-triage: true` in its YAML frontmatter inside any folder. Swipe Triage auto-discovers it, and both you and your AI tools can edit swipe labels, colors, verdicts, and destinations in plain YAML.
-- **Two drop-in modes:**
-  - **Multi-card digest (`cards` mode):** Parse multiple `## ` (or `### `) cards inside daily or batch digest notes. Updates verdicts in place, flips note frontmatter `status` to `reviewed` when the last pending card is cleared, and optionally appends liked cards to a sink note.
-  - **One note per card (`notes` mode):** Dump fleeting notes, web clippings, bookmarks, or inbox drafts into a folder. Swipe to move notes into reversible subfolders (`./Keep`, `./Archive`, `./Someday`, `./Dismissed`), set frontmatter verdicts, append `- [ ] [[Note]]` links to a saved note, or optionally trash.
-- **Safe defaults & full Undo:** All 3 starter presets use **reversible** actions (moves, verdict updates, and sink-note appends) so an accidental swipe can always be undone with `Cmd/Ctrl+Z`. `trash` is available as an explicit opt-in action, and Undo works on it too until you switch decks or close the view.
-- **1-click folder scaffolder:** Run **Swipe Triage: Create triage folder** to scaffold a ready-to-swipe folder (`Inbox triage`, `AI digest feed`, or `Reading queue`) with `_deck.md`, subfolders or `saved.md`, and starter sample cards—without ever silently overwriting an existing `_deck.md`.
-- **Built-in AI prompt & schema copy:** Choose **Copy AI prompt** from the deck's ⋯ menu (or run **Swipe Triage: Copy AI prompt for active deck**) to copy a tailored prompt telling any AI agent the exact format to write and how to read your past verdicts back.
-- **Live auto-refresh + mobile native (`isDesktopOnly: false`):** Automatically picks up newly dropped files from agents or sync, supports smooth 4-direction touch & mouse drag physics, keyboard shortcuts, and Obsidian light/dark themes.
-
----
-
-## Controls
-
-| Action | Gesture | Keyboard |
-| --- | --- | --- |
-| **Right** (e.g. Keep / Star) | Swipe right | `→` or `D` |
-| **Left** (e.g. Dismiss / Drop / No) | Swipe left | `←` or `A` |
-| **Up** (e.g. Archive / Tried / Read) | Swipe up | `↑` or `W` |
-| **Down** (e.g. Someday / Meh / Later) | Swipe down | `↓` or `S` |
-| **Skip** (move to end of queue) | Tap Skip | `Space` |
-| **Undo** (reverts verdicts, moves & saved lines*) | Tap Undo | `Cmd/Ctrl + Z` or `Z` |
-| **Open source note** | Tap note icon | `O` |
-| **Open external source URL** | Tap footer link | `V` |
-| **Toggle "How to try it" steps** | Tap drawer | `E` |
-| **Refresh deck** | ⋯ → Refresh deck | `R` |
-| **Keyboard shortcuts** | ⋯ → Keyboard shortcuts | `?` |
-
-*\*A `trash` swipe only marks the note at first. The file goes to Obsidian's trash when you switch decks or close the Swipe Triage view, so Undo works until then. After that, restore it from your trash folder.*
-
----
-
-## Quick Start (30 Seconds)
-
-1. Open the Command Palette and run **Swipe Triage: Create triage folder**.
-2. Pick a starter preset:
-   - **Inbox triage** — dump any notes into a folder and swipe into `./Keep`, `./Archive`, `./Someday`, or `./Dismissed`.
-   - **AI digest feed** — multi-card `## ` suggestion digests with in-place `**Verdict:**` feedback and auto-saved favorites in `./saved.md`.
-   - **Reading queue** — bookmark/clipping notes with `Star` (`./favorites.md`), `Read` (`./Read`), `Later`, and `Drop` (`./Dropped`).
-3. Swipe through the sample cards, then drop your own notes in—or click **Copy AI prompt** to wire up an AI agent or script.
-
----
-
-## Configuring a Folder with `_deck.md`
-
-Place a `_deck.md` file inside any folder to turn it into a self-contained deck:
+You can configure everything in the visual editor, or edit `_deck.md` directly in YAML:
 
 ```yaml
 ---
@@ -126,27 +142,15 @@ directions:
 ---
 ```
 
-### Path resolution in `_deck.md`
-- **Relative to the deck folder (recommended):** Prefix with `./` (for example, `target_folder: "./Keep"` or `target_note: "./saved.md"`). These keep working even if you rename or move the parent folder.
-- **Relative to the vault root:** Omit `./` (for example, `target_folder: "Projects/Keep"` or `target_note: "Lists/saved.md"`).
-
-### Supported direction actions
-- `verdict` — update the card's `**Verdict:**` line (`cards` mode) or frontmatter property (`notes` mode) in place.
-- `append-note` — update the verdict **and** append a `- [ ]` checklist item to `target_note` under `target_heading` (created automatically if missing).
-- `move` (`notes` mode) — update optional frontmatter verdict and move the note to `target_folder` (fully reversible with Undo).
-- `trash` (`notes` mode, explicit opt-in) — set the verdict now, then move the note to trash (using Obsidian's deleted-files preference) when you switch decks or close the view. Undo works until then.
-
----
-
-## Card Format (`cards` mode)
-
-Any `## ` (or `### `) heading outside fenced code blocks containing a `**Verdict:** pending` line is recognized as a card. Structured fields (`_score X_`, `**What it is:**`, `**Why it matters:**`, `> quote`, `**How to try it:**`, `**Effort:**`, `**Source:**`) are styled automatically, and any extra Markdown renders natively inside the card. Minimal free-form cards work too—only a heading and `**Verdict:** pending` are required.
+**Path resolution in `_deck.md`:**
+- Prefix with `./` for paths inside the deck folder (for example, `target_folder: "./Keep"` or `target_note: "./saved.md"`). These keep working even if you rename or move the deck folder.
+- Omit `./` for paths relative to your vault root (for example, `target_folder: "Projects/Keep"` or `target_note: "Lists/saved.md"`).
 
 ---
 
 ## Privacy
 
-Swipe Triage works entirely inside your vault. It makes no network requests, collects no telemetry, and never reads or writes files outside the vault. "AI-assisted" means the plugin hands you a prompt to paste into the tool of your choice; it never calls an AI service itself.
+Swipe Triage reads and writes vault files and collects no telemetry. It uses Obsidian’s Markdown renderer for card previews, so remote images embedded in your notes can load as they do in Obsidian. Source links open in your browser when you select them. **Copy AI prompt** puts text on your clipboard for you to paste into a tool of your choice.
 
 ---
 
@@ -179,7 +183,7 @@ Swipe Triage works entirely inside your vault. It makes no network requests, col
 
 ```bash
 npm install
-npm test        # Run parser + vaultService regression tests
+npm test        # Run parser, vaultService & view tests
 npm run lint    # Run eslint-plugin-obsidianmd checks
 npm run build   # Type-check & bundle main.js
 ```

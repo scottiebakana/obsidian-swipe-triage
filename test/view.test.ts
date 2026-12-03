@@ -44,17 +44,29 @@ function createView() {
 	return { view, service, cards, scan };
 }
 
-test("an explicit empty settings deck list persists with either discovery setting", async () => {
+test("fresh installs start with no phantom decks and saved deck lists persist with either discovery setting", async () => {
 	const plugin = new SwipeTriagePlugin();
+	const customDeck = createDeckFromPreset("inbox", "Inbox");
 	for (const autoDiscoverDeckFiles of [true, false]) {
 		plugin.loadData = async () => ({ decks: [], autoDiscoverDeckFiles });
 		await plugin.loadSettings();
 		assert.deepEqual(plugin.settings.decks, []);
 		assert.equal(plugin.settings.autoDiscoverDeckFiles, autoDiscoverDeckFiles);
+
+		plugin.loadData = async () => ({
+			decks: [customDeck],
+			activeDeckId: customDeck.id,
+			autoDiscoverDeckFiles,
+		});
+		await plugin.loadSettings();
+		assert.equal(plugin.settings.decks.length, 1);
+		assert.equal(plugin.settings.activeDeckId, customDeck.id);
 	}
 	plugin.loadData = async () => ({});
 	await plugin.loadSettings();
-	assert.ok(plugin.settings.decks.length > 0);
+	assert.deepEqual(plugin.settings.decks, []);
+	assert.equal(plugin.settings.activeDeckId, "");
+	assert.equal(plugin.settings.autoDiscoverDeckFiles, true);
 });
 
 test("an older scan cannot replace a newer refresh or clear its loading state", async () => {
@@ -149,4 +161,110 @@ test("closing the view discards an in-flight scan and avoids a late render", asy
 	await loading;
 	assert.equal(renders, 1);
 	assert.deepEqual(view["queue"], []);
+});
+
+test("editing a registered deck preserves its stable ID, registration, Undo stack, and deferred trash", async () => {
+	const fakeDeck = createDeckFromPreset("inbox", "Inbox", "My Inbox", "registered-inbox");
+	const plugin = new SwipeTriagePlugin();
+	plugin.saveData = async () => {};
+	plugin.settings = {
+		activeDeckId: "registered-inbox",
+		autoDiscoverDeckFiles: true,
+		decks: [fakeDeck],
+	};
+
+	const cards = [
+		{
+			id: "note::Inbox/one.md",
+			mode: "notes" as const,
+			filePath: "Inbox/one.md",
+			fileName: "one.md",
+			fileBasename: "one",
+			date: "2026-12-01",
+			cardIndex: 0,
+			cardNumber: null,
+			headingRaw: "",
+			headingSubpath: "",
+			bodyFingerprint: "one",
+			title: "One",
+			score: null,
+			seenInMultipleSources: false,
+			whatItIs: "",
+			whyItMatters: "",
+			sourceQuote: null,
+			unverifiedQuote: false,
+			warningText: null,
+			howToTrySteps: [],
+			extraMarkdown: "Body",
+			effort: "",
+			verdict: "pending",
+			verdictLineIndex: -1,
+			sourceLabel: "",
+			sourceUrl: "",
+			sourceVia: "",
+			tags: [],
+		},
+	];
+	let currentDeck = fakeDeck;
+	let committedTrash = false;
+	const service = {
+		getAllDecks: (s: typeof plugin.settings) =>
+			s.decks.map((d) => ({ ...currentDeck, id: d.id })),
+		scanDeck: async (): Promise<DeckScanResult> => ({
+			pendingCards: cards,
+			totalCardCount: cards.length,
+			folderExists: true,
+			patternErrors: [],
+			zeroCardFiles: [],
+		}),
+		commitPendingTrash: async () => {
+			committedTrash = true;
+			return 1;
+		},
+	};
+	plugin.vaultService = service as unknown as SwipeTriageVaultService;
+
+	const view = new SwipeTriageView({} as WorkspaceLeaf, plugin);
+	view["syncView"] = () => {};
+	await view.reloadDeck();
+
+	// Seed a pending trash undo slot
+	view["undoStack"].push({
+		id: 1,
+		entry: {
+			kind: "swipe",
+			deck: currentDeck,
+			direction: "left",
+			directionConfig: currentDeck.directions.left,
+			card: cards[0],
+			hadPreviousVerdictProp: false,
+			movedToPath: null,
+			appendedSinkNotePath: null,
+			appendedSinkHeading: null,
+			appendedSinkLine: null,
+			createdSinkSection: false,
+			trashed: false,
+			pendingTrash: true,
+		},
+	});
+
+	// Simulate saving an edited version of the registered deck
+	const edited: typeof fakeDeck = {
+		...fakeDeck,
+		id: "deck-file:Inbox",
+		name: "Renamed Inbox",
+		source: "deck-file",
+		deckFilePath: "Inbox/_deck.md",
+	};
+	currentDeck = edited;
+	await plugin.selectScaffoldedDeck(edited, "registered-inbox");
+
+	assert.equal(plugin.settings.activeDeckId, "registered-inbox");
+	assert.equal(plugin.settings.decks.length, 1);
+	assert.equal(plugin.settings.decks[0].id, "registered-inbox");
+	assert.equal(plugin.settings.decks[0].name, "Renamed Inbox");
+
+	await view.reloadDeck();
+	assert.equal(committedTrash, false);
+	assert.equal(view["undoStack"].length, 1);
 });

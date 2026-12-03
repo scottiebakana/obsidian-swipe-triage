@@ -4,7 +4,10 @@ import {
 	generateAiPrompt,
 	generateDeckFileMarkdown,
 	generateSampleFiles,
+	normalizeSinkHeading,
 	parseDeckConfigFromFrontmatter,
+	resolveDeckTargetPath,
+	slugifyVerdict,
 } from "../src/deckConfig.ts";
 import {
 	appendSinkEntry,
@@ -508,4 +511,53 @@ test("custom verdict labels and mixed newline styles change only the value", () 
 		restoreLineText: result.previousLineText,
 	}).updatedContent, original);
 	assert.throws(() => updateCardVerdictInContent(original, card, "done\n## another heading", deck));
+});
+
+test("deck setup path, heading, and verdict helpers normalize user input safely", () => {
+	assert.equal(resolveDeckTargetPath("00 Inbox", "./Keep"), "00 Inbox/Keep");
+	assert.equal(resolveDeckTargetPath("", "./Keep"), "Keep");
+	assert.equal(resolveDeckTargetPath("00 Inbox", "/"), "/");
+	assert.equal(resolveDeckTargetPath("00 Inbox", "Projects/Active/"), "Projects/Active");
+	assert.equal(resolveDeckTargetPath("00 Inbox", "../Outside"), undefined);
+	assert.equal(resolveDeckTargetPath("00 Inbox", "./"), undefined);
+
+	assert.equal(slugifyVerdict("Move to Projects!"), "move-to-projects");
+	assert.equal(slugifyVerdict("   ", "right"), "right");
+
+	assert.equal(normalizeSinkHeading("Saved items"), "## Saved items");
+	assert.equal(normalizeSinkHeading("### Starred"), "### Starred");
+	assert.equal(normalizeSinkHeading("   "), "## Saved items");
+
+	// Explicit vault-relative paths and cleared exclude filters survive serialization & re-parsing
+	const deck = createDeckFromPreset("inbox", "Inbox", "Inbox");
+	deck.excludePattern = "";
+	deck.directions.right.targetFolder = "Inbox/Keep";
+	deck.directions.right.targetFolderSpec = "Inbox/Keep";
+	const md = generateDeckFileMarkdown(deck);
+	assert.ok(md.includes('exclude_pattern: ""'));
+	assert.ok(md.includes('target_folder: "Inbox/Keep"'));
+	assert.ok(!md.includes('target_folder: "./Keep"'));
+
+	const reparsed = parseDeckConfigFromFrontmatter(
+		{
+			"swipe-triage": true,
+			name: "Inbox",
+			mode: "notes",
+			exclude_pattern: "",
+			directions: {
+				right: {
+					label: "Keep",
+					verdict: "keep",
+					color: "green",
+					action: "move",
+					target_folder: "Inbox/Keep",
+				},
+			},
+		},
+		"Inbox",
+		"Inbox/_deck.md"
+	);
+	assert.equal(reparsed?.excludePattern, "");
+	assert.equal(reparsed?.directions.right.targetFolder, "Inbox/Keep");
+	assert.equal(reparsed?.directions.right.targetFolderSpec, "Inbox/Keep");
 });

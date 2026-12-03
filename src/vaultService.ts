@@ -1,9 +1,13 @@
 import { App, TFile, TFolder, normalizePath, parseYaml } from "obsidian";
 import {
 	DECK_CONFIG_FILENAME,
+	applyDeckConfigToFrontmatter,
+	deckConfigSemanticSignature,
 	generateDeckFileMarkdown,
 	generateSampleFiles,
+	normalizeSinkHeading,
 	parseDeckConfigFromFrontmatter,
+	deckFileId,
 } from "./deckConfig";
 import {
 	appendSinkEntry,
@@ -41,6 +45,29 @@ export interface DeckScanResult {
 	totalCardCount: number;
 	folderExists: boolean;
 	patternErrors: string[];
+}
+
+export interface VaultFolderSummary {
+	path: string;
+	name: string;
+	noteCount: number;
+	hasDeckFile: boolean;
+}
+
+export interface SaveDeckOptions {
+	overwriteDeckFile?: boolean;
+	/** When updating an existing `_deck.md`, patch only plugin-owned frontmatter keys and preserve user Markdown/properties. */
+	patchExistingFile?: boolean;
+	expectedDeckFile?: TFile;
+	includeSamples?: boolean;
+	createTargets?: boolean;
+	/** Optional callback for non-fatal warnings (e.g., an optional sample card could not be written). */
+	onWarning?: (message: string) => void;
+}
+
+function isDeckConfigNotePath(path: string): boolean {
+	const leaf = path.split("/").pop() || "";
+	return leaf.toLowerCase() === DECK_CONFIG_FILENAME.toLowerCase();
 }
 
 /** Vault path of a sink note, with the `.md` extension Obsidian needs to list the file. */
@@ -154,11 +181,103 @@ export class SwipeTriageVaultService {
 	private app: App;
 	private cardFiles = new WeakMap<TriageCard, TFile>();
 	private undoFiles = new WeakMap<SwipeUndoEntry, TFile>();
-	private freshDeckFiles = new WeakMap<TFile, DeckConfig>();
+	private freshDeckFiles = new WeakMap<
+		TFile,
+		{ deck: DeckConfig; signature: string; writtenMtime: number }
+	>();
 	private writeQueue: Promise<unknown> = Promise.resolve();
 
 	constructor(app: App) {
 		this.app = app;
+	}
+
+	private readDeckFromFile(file: TFile, folderPath: string): DeckConfig | null {
+		const cache = this.app.metadataCache.getFileCache(file);
+		const parsed = cache
+			? parseDeckConfigFromFrontmatter(cache.frontmatter, folderPath, file.path)
+			: null;
+		const fresh = this.freshDeckFiles.get(file);
+		if (fresh) {
+			if (
+				fresh.deck.deckFilePath !== file.path ||
+				file.stat.mtime !== fresh.writtenMtime
+			) {
+				this.freshDeckFiles.delete(file);
+				return parsed;
+			}
+			if (parsed && deckConfigSemanticSignature(parsed) === fresh.signature) {
+				this.freshDeckFiles.delete(file);
+				return parsed;
+			}
+			return fresh.deck;
+		}
+		return parsed;
+	}
+
+	/**
+	 * Returns all folders in the vault (excluding vault root) sorted by path,
+	 * along with how many direct Markdown notes each contains.
+	 */
+	listVaultFolders(): VaultFolderSummary[] {
+		const folders: VaultFolderSummary[] = [];
+		const visit = (folder: TFolder) => {
+			if (!folder.isRoot()) {
+				folders.push(this.summarizeFolder(folder));
+			}
+			for (const child of folder.children) {
+				if (child instanceof TFolder) {
+					visit(child);
+				}
+			}
+		};
+		visit(this.app.vault.getRoot());
+		folders.sort((a, b) => a.path.localeCompare(b.path));
+		return folders;
+	}
+
+	/**
+	 * Summarizes an existing vault folder by path, or returns null if it does not exist yet.
+	 */
+	getFolderSummary(folderPath: string): VaultFolderSummary | null {
+		const cleaned = folderPath.trim().replace(/^\/+|\/+$/g, "");
+		if (cleaned.split(/[\\/]/).includes("..")) return null;
+		const abstract = cleaned
+			? this.app.vault.getAbstractFileByPath(normalizePath(cleaned))
+			: this.app.vault.getRoot();
+		if (!(abstract instanceof TFolder)) return null;
+		return this.summarizeFolder(abstract);
+	}
+
+	private summarizeFolder(folder: TFolder): VaultFolderSummary {
+		let noteCount = 0;
+		let hasDeckFile = false;
+		for (const child of folder.children) {
+			if (child instanceof TFile && child.extension === "md") {
+				if (child.name === DECK_CONFIG_FILENAME) {
+					hasDeckFile = true;
+				} else {
+					noteCount++;
+				}
+			}
+		}
+		const path = folder.isRoot() ? "" : normalizePath(folder.path);
+		return {
+			path,
+			name: folder.isRoot() ? "Vault root (/)" : folder.name,
+			noteCount,
+			hasDeckFile,
+		};
+	}
+
+	/**
+	 * Returns all Markdown note paths in the vault (excluding `_deck.md`), sorted alphabetically.
+	 */
+	listVaultNotes(): string[] {
+		return this.app.vault
+			.getMarkdownFiles()
+			.filter((file) => file.name !== DECK_CONFIG_FILENAME)
+			.map((file) => file.path)
+			.sort((a, b) => a.localeCompare(b));
 	}
 
 	/**
@@ -172,12 +291,8 @@ export class SwipeTriageVaultService {
 		if (settings.autoDiscoverDeckFiles) {
 			for (const file of this.app.vault.getMarkdownFiles()) {
 				if (file.name !== DECK_CONFIG_FILENAME) continue;
-				const cache = this.app.metadataCache.getFileCache(file);
 				const folderPath = file.parent?.isRoot() ? "" : file.parent?.path ?? "";
-				const parsed = cache
-					? parseDeckConfigFromFrontmatter(cache.frontmatter, folderPath, file.path)
-					: this.freshDeckFiles.get(file);
-				if (cache) this.freshDeckFiles.delete(file);
+				const parsed = this.readDeckFromFile(file, folderPath);
 				if (parsed) {
 					discoveredByFolder.set(normalizePath(parsed.folderPath), parsed);
 				}
@@ -214,6 +329,7 @@ export class SwipeTriageVaultService {
 	 */
 	getExistingDeckFile(folderPath: string): TFile | null {
 		const cleaned = folderPath.trim().replace(/^\/+|\/+$/g, "");
+		if (cleaned.split(/[\\/]/).includes("..")) return null;
 		const deckPath = cleaned
 			? normalizePath(`${cleaned}/${DECK_CONFIG_FILENAME}`)
 			: DECK_CONFIG_FILENAME;
@@ -227,11 +343,8 @@ export class SwipeTriageVaultService {
 	getExistingDeckConfig(folderPath: string): DeckConfig | null {
 		const deckFile = this.getExistingDeckFile(folderPath);
 		if (!deckFile) return null;
-		const cache = this.app.metadataCache.getFileCache(deckFile);
 		const cleaned = folderPath.trim().replace(/^\/+|\/+$/g, "");
-		return cache
-			? parseDeckConfigFromFrontmatter(cache.frontmatter, cleaned, deckFile.path)
-			: this.freshDeckFiles.get(deckFile) ?? null;
+		return this.readDeckFromFile(deckFile, cleaned);
 	}
 
 	private getExcludedSinkPaths(deck: DeckConfig): Set<string> {
@@ -495,7 +608,10 @@ export class SwipeTriageVaultService {
 				throw new Error(`Direction "${dirConfig.label}" uses move without a valid destination folder.`);
 			}
 			destFolder = normalizePath(targetFolder);
-			if (destFolder === file.parent?.path && !verdictValue) {
+			const currentFolder = file.parent?.isRoot()
+				? "/"
+				: normalizePath(file.parent?.path ?? "");
+			if (destFolder === currentFolder && !verdictValue) {
 				throw new Error("This move leaves the note in its current folder without a verdict.");
 			}
 		}
@@ -563,10 +679,10 @@ export class SwipeTriageVaultService {
 
 			if (destFolder !== undefined) {
 				const currentFolder = file.parent?.isRoot()
-					? ""
-					: (file.parent?.path ?? "");
+					? "/"
+					: normalizePath(file.parent?.path ?? "");
 				// Already in the destination: don't rename it to "name-2.md" against itself
-				if (normalizePath(currentFolder) !== destFolder) {
+				if (currentFolder !== destFolder) {
 					const destPath = this.resolveUniqueFilePath(destFolder, file.name);
 					if (destPath !== file.path) {
 						await this.app.fileManager.renameFile(file, destPath);
@@ -793,26 +909,287 @@ export class SwipeTriageVaultService {
 		});
 	}
 
-	async writeDeckFile(deck: DeckConfig, overwrite = true): Promise<TFile> {
-		const folder = normalizePath(deck.folderPath.trim());
+	async writeDeckFile(
+		deck: DeckConfig,
+		overwrite = true,
+		patchExisting = false,
+		expectedDeckFile?: TFile
+	): Promise<TFile> {
+		const rawFolder = deck.folderPath.trim().replace(/^\/+|\/+$/g, "");
+		if (rawFolder.split(/[\\/]/).includes("..")) {
+			throw new Error("The deck folder must be inside the vault.");
+		}
+		const folder = rawFolder ? normalizePath(rawFolder) : "";
 		if (folder) {
 			await this.ensureFolderExists(folder);
 		}
 		const deckPath = folder
 			? normalizePath(`${folder}/${DECK_CONFIG_FILENAME}`)
 			: DECK_CONFIG_FILENAME;
-		const content = generateDeckFileMarkdown(deck);
+		const normalizedDeck: DeckConfig = { ...deck, folderPath: folder };
 		const existing = this.app.vault.getAbstractFileByPath(deckPath);
+		if (expectedDeckFile && existing !== expectedDeckFile) {
+			throw new Error("_deck.md moved or was replaced. Reopen the deck editor to continue.");
+		}
+		if (existing && !(existing instanceof TFile)) {
+			throw new Error(`A folder already exists at "${deckPath}".`);
+		}
 		let file: TFile;
 		if (existing instanceof TFile) {
 			if (!overwrite) throw new DeckAlreadyExistsError(existing.path);
-			await this.app.vault.process(existing, () => content);
+			if (patchExisting) {
+				await this.app.fileManager.processFrontMatter(
+					existing,
+					(fm: Record<string, unknown>) => {
+						applyDeckConfigToFrontmatter(fm, normalizedDeck);
+					}
+				);
+			} else {
+				const content = generateDeckFileMarkdown(normalizedDeck);
+				await this.app.vault.process(existing, () => content);
+			}
 			file = existing;
 		} else {
+			const content = generateDeckFileMarkdown(normalizedDeck);
 			file = await this.app.vault.create(deckPath, content);
 		}
-		this.freshDeckFiles.set(file, { ...deck, source: "deck-file", deckFilePath: file.path });
+		const savedDeck: DeckConfig = {
+			...normalizedDeck,
+			source: "deck-file",
+			deckFilePath: file.path,
+		};
+		this.freshDeckFiles.set(file, {
+			deck: savedDeck,
+			signature: deckConfigSemanticSignature(savedDeck),
+			writtenMtime: file.stat.mtime,
+		});
 		return file;
+	}
+
+	private assertFolderPathAvailable(folderPath: string): void {
+		const normalized = normalizePath(folderPath);
+		if (!normalized || normalized === "/") return;
+		const segments = normalized.split("/");
+		let current = "";
+		for (const seg of segments) {
+			current = current ? `${current}/${seg}` : seg;
+			const existing = this.app.vault.getAbstractFileByPath(current);
+			if (existing && !(existing instanceof TFolder)) {
+				throw new Error(`A file already exists at "${current}".`);
+			}
+		}
+	}
+
+	private assertSinkNotePathAvailable(sinkPath: string): void {
+		if (!sinkPath || sinkPath === "/" || sinkPath.split(/[\\/]/).includes("..")) {
+			throw new Error(`"${sinkPath}" is not a valid note path.`);
+		}
+		if (isDeckConfigNotePath(sinkPath)) {
+			throw new Error(
+				`"${DECK_CONFIG_FILENAME}" is reserved for deck configuration. Choose a different target note.`
+			);
+		}
+		const existing = this.app.vault.getAbstractFileByPath(sinkPath);
+		if (existing instanceof TFolder) {
+			throw new Error(
+				`A folder already exists at "${sinkPath}". Choose a different target note.`
+			);
+		}
+		const lastSlash = sinkPath.lastIndexOf("/");
+		if (lastSlash > 0) {
+			this.assertFolderPathAvailable(sinkPath.slice(0, lastSlash));
+		}
+	}
+
+	/**
+	 * Saves a customized deck configuration to `_deck.md`, automatically creating
+	 * the deck folder, any destination folders or sink notes, and optional sample cards.
+	 * Validates all targets before mutating the vault, and refuses to overwrite an
+	 * existing `_deck.md` unless `overwriteDeckFile` is true.
+	 */
+	saveDeckConfig(deck: DeckConfig, options: SaveDeckOptions = {}): Promise<DeckConfig> {
+		return this.enqueueWrite(() => this.saveDeckConfigToVault(deck, options));
+	}
+
+	private async saveDeckConfigToVault(
+		deck: DeckConfig,
+		options: SaveDeckOptions
+	): Promise<DeckConfig> {
+		const {
+			overwriteDeckFile = false,
+			patchExistingFile = false,
+			expectedDeckFile,
+			includeSamples = false,
+			createTargets = true,
+			onWarning,
+		} = options;
+
+		const rawFolder = deck.folderPath.trim().replace(/^\/+|\/+$/g, "");
+		if (rawFolder.split(/[\\/]/).includes("..")) {
+			throw new Error("The deck folder must be inside the vault.");
+		}
+		const cleanedFolder = rawFolder ? normalizePath(rawFolder) : "";
+		if (cleanedFolder) {
+			this.assertFolderPathAvailable(cleanedFolder);
+		}
+
+		const deckPath = cleanedFolder
+			? normalizePath(`${cleanedFolder}/${DECK_CONFIG_FILENAME}`)
+			: DECK_CONFIG_FILENAME;
+		const existingAtDeckPath = this.app.vault.getAbstractFileByPath(deckPath);
+		if (expectedDeckFile && existingAtDeckPath !== expectedDeckFile) {
+			throw new Error("_deck.md moved or was replaced. Reopen the deck editor to continue.");
+		}
+		if (existingAtDeckPath instanceof TFolder) {
+			throw new Error(`A folder already exists at "${deckPath}".`);
+		}
+		if (existingAtDeckPath instanceof TFile && !overwriteDeckFile) {
+			throw new DeckAlreadyExistsError(existingAtDeckPath.path);
+		}
+
+		const dirs: SwipeDirection[] = ["left", "down", "right", "up"];
+		const normalizedDirections = { ...deck.directions };
+		const deckFolderComparable = cleanedFolder || "/";
+		const folderPaths = new Set([deckFolderComparable]);
+		const notePaths = new Set([deckPath]);
+		for (const d of dirs) {
+			const cfg = deck.directions[d];
+			const action =
+				deck.mode === "cards" && (cfg.action === "move" || cfg.action === "trash")
+					? "verdict"
+					: cfg.action;
+			const targetFolder =
+				action === "move" && cfg.targetFolder?.trim()
+					? normalizePath(cfg.targetFolder.trim())
+					: undefined;
+			const targetNote =
+				action === "append-note" && cfg.targetNote?.trim()
+					? sinkNotePath(cfg.targetNote)
+					: undefined;
+			const targetHeading =
+				action === "append-note"
+					? normalizeSinkHeading(cfg.targetHeading || "## Saved items")
+					: undefined;
+
+			if (action === "move") {
+				if (!targetFolder || targetFolder.split(/[\\/]/).includes("..")) {
+					throw new Error(
+						`Swipe "${cfg.label || d}" uses "Move to folder" without a valid destination folder.`
+					);
+				}
+				this.assertFolderPathAvailable(targetFolder);
+				folderPaths.add(targetFolder);
+				if (targetFolder === deckFolderComparable && !cfg.verdict.trim()) {
+					throw new Error(
+						`Swipe "${cfg.label || d}" moves notes to the same folder without a status verdict.`
+					);
+				}
+			}
+			if (action === "append-note") {
+				if (!targetNote || targetNote.split(/[\\/]/).includes("..")) {
+					throw new Error(
+						`Swipe "${cfg.label || d}" uses "Save link to note" without a valid destination note.`
+					);
+				}
+				this.assertSinkNotePathAvailable(targetNote);
+				notePaths.add(targetNote);
+				const parent = targetNote.slice(0, Math.max(0, targetNote.lastIndexOf("/")));
+				if (parent) folderPaths.add(parent);
+			}
+
+			normalizedDirections[d] = {
+				label: cfg.label.trim() || d,
+				verdict: cfg.verdict.trim(),
+				color: cfg.color,
+				action,
+				...(targetFolder ? { targetFolder } : {}),
+				...(targetFolder && cfg.targetFolderSpec ? { targetFolderSpec: cfg.targetFolderSpec } : {}),
+				...(targetNote ? { targetNote } : {}),
+				...(targetNote && cfg.targetNoteSpec ? { targetNoteSpec: cfg.targetNoteSpec } : {}),
+				...(targetHeading ? { targetHeading } : {}),
+			};
+		}
+
+		for (const note of notePaths) {
+			for (const folder of folderPaths) {
+				if (folder === note || folder.startsWith(`${note}/`)) {
+					throw new Error(`"${note}" is needed as both a note and a folder. Choose a different destination.`);
+				}
+			}
+		}
+
+		const normalizedDeck: DeckConfig = {
+			...deck,
+			id: deckFileId(cleanedFolder),
+			name: deck.name.trim() || cleanedFolder.split("/").pop() || "Vault root",
+			folderPath: cleanedFolder,
+			directions: normalizedDirections,
+		};
+
+		const patternErrors = validateDeckPatterns(normalizedDeck);
+		if (patternErrors.length > 0) {
+			throw new Error(patternErrors[0]);
+		}
+
+		if (cleanedFolder) {
+			await this.ensureFolderExists(cleanedFolder);
+		}
+
+		if (createTargets) {
+			for (const d of dirs) {
+				const cfg = normalizedDeck.directions[d];
+				if (cfg.action === "move" && cfg.targetFolder) {
+					await this.ensureFolderExists(normalizePath(cfg.targetFolder));
+				}
+				if (cfg.action === "append-note" && cfg.targetNote) {
+					const sinkPath = sinkNotePath(cfg.targetNote);
+					if (!this.app.vault.getAbstractFileByPath(sinkPath)) {
+						await this.createSinkNote(
+							sinkPath,
+							cfg.targetHeading || "## Saved items"
+						);
+					}
+				}
+			}
+		}
+
+		const deckFile = await this.writeDeckFile(
+			normalizedDeck,
+			overwriteDeckFile,
+			patchExistingFile,
+			expectedDeckFile
+		);
+		const createdDeck: DeckConfig = {
+			...normalizedDeck,
+			source: "deck-file",
+			deckFilePath: deckFile.path,
+		};
+
+		if (includeSamples) {
+			const today = formatLocalDate();
+			const samples = generateSampleFiles(createdDeck, today);
+			let failedSamples = 0;
+			for (const sample of samples) {
+				const samplePath = cleanedFolder
+					? normalizePath(`${cleanedFolder}/${sample.relativeName}`)
+					: sample.relativeName;
+				if (!this.app.vault.getAbstractFileByPath(samplePath)) {
+					try {
+						await this.app.vault.create(samplePath, sample.content);
+					} catch (err) {
+						failedSamples++;
+						console.warn(`Swipe Triage: could not create sample card "${samplePath}"`, err);
+					}
+				}
+			}
+			if (failedSamples > 0) {
+				onWarning?.(
+					"Deck saved, but some sample cards could not be created."
+				);
+			}
+		}
+
+		return createdDeck;
 	}
 
 	/**
@@ -830,60 +1207,21 @@ export class SwipeTriageVaultService {
 		if (folderPath.split(/[\\/]/).includes("..")) {
 			throw new Error("The deck folder must be inside the vault.");
 		}
-		const cleanedFolder = normalizePath(
-			folderPath.trim().replace(/^\/+|\/+$/g, "")
-		);
-
-		const existingDeck = this.getExistingDeckFile(cleanedFolder);
-		if (existingDeck && !overwriteDeckFile) {
-			throw new DeckAlreadyExistsError(existingDeck.path);
-		}
+		const rawFolder = folderPath.trim().replace(/^\/+|\/+$/g, "");
+		const cleanedFolder = rawFolder ? normalizePath(rawFolder) : "";
 
 		const deck = createDeckFromPreset(
 			preset,
 			cleanedFolder,
 			customName,
-			`deck-file:${cleanedFolder || "__root__"}`
+			deckFileId(cleanedFolder)
 		);
 
-		if (cleanedFolder) {
-			await this.ensureFolderExists(cleanedFolder);
-		}
-
-		const dirs: SwipeDirection[] = ["left", "down", "right", "up"];
-		for (const d of dirs) {
-			const cfg = deck.directions[d];
-			if (cfg.action === "move" && cfg.targetFolder) {
-				await this.ensureFolderExists(normalizePath(cfg.targetFolder));
-			}
-			if (cfg.action === "append-note" && cfg.targetNote) {
-				const sinkPath = sinkNotePath(cfg.targetNote);
-				if (!this.app.vault.getAbstractFileByPath(sinkPath)) {
-					await this.createSinkNote(
-						sinkPath,
-						cfg.targetHeading || "## Saved items"
-					);
-				}
-			}
-		}
-
-		const deckFile = await this.writeDeckFile(deck, overwriteDeckFile);
-		const createdDeck: DeckConfig = { ...deck, source: "deck-file", deckFilePath: deckFile.path };
-
-		if (includeSamples) {
-			const today = formatLocalDate();
-			const samples = generateSampleFiles(deck, today);
-			for (const sample of samples) {
-				const samplePath = cleanedFolder
-					? normalizePath(`${cleanedFolder}/${sample.relativeName}`)
-					: sample.relativeName;
-				if (!this.app.vault.getAbstractFileByPath(samplePath)) {
-					await this.app.vault.create(samplePath, sample.content);
-				}
-			}
-		}
-
-		return createdDeck;
+		return this.saveDeckConfig(deck, {
+			overwriteDeckFile,
+			includeSamples,
+			createTargets: true,
+		});
 	}
 
 	async openCardSourceNote(card: TriageCard): Promise<void> {
@@ -919,7 +1257,11 @@ export class SwipeTriageVaultService {
 			throw new Error(`Direction "${cfg.label}" uses append-note without a valid target note.`);
 		}
 		const path = sinkNotePath(target);
-		if (path.toLowerCase() === file.path.toLowerCase() || this.app.vault.getAbstractFileByPath(path) instanceof TFolder) {
+		if (
+			isDeckConfigNotePath(path) ||
+			path.toLowerCase() === file.path.toLowerCase() ||
+			this.app.vault.getAbstractFileByPath(path) instanceof TFolder
+		) {
 			throw new Error(`Cannot append to "${path}". Choose a different Markdown note.`);
 		}
 		if (!/^#{1,6}[ \t]+[^\r\n]+$/.test(heading)) {
@@ -1024,7 +1366,9 @@ export class SwipeTriageVaultService {
 
 	private resolveUniqueFilePath(destFolder: string, fileName: string): string {
 		const join = (name: string) =>
-			destFolder ? normalizePath(`${destFolder}/${name}`) : normalizePath(name);
+			destFolder && destFolder !== "/"
+				? normalizePath(`${destFolder}/${name}`)
+				: normalizePath(name);
 		const candidate = join(fileName);
 		if (!this.app.vault.getAbstractFileByPath(candidate)) {
 			return candidate;

@@ -17,7 +17,8 @@ import { DECK_CONFIG_FILENAME } from "./deckConfig";
 import type SwipeTriagePlugin from "./main";
 import {
 	AiPromptModal,
-	CreateTriageFolderModal,
+	DeckSetupModal,
+	FolderSuggestModal,
 	KeyboardShortcutsModal,
 	TrashEmptyFilesModal,
 } from "./modals";
@@ -361,7 +362,7 @@ export class SwipeTriageView extends ItemView {
 				return false;
 			}
 			if (key === "?") {
-				new KeyboardShortcutsModal(this.app, this.activeDeck).open();
+				this.plugin.openModal(new KeyboardShortcutsModal(this.app, this.activeDeck));
 				return false;
 			}
 		});
@@ -413,10 +414,16 @@ export class SwipeTriageView extends ItemView {
 			const scan = activeDeck ? await this.plugin.vaultService.scanDeck(activeDeck) : null;
 			if (!isCurrent() || deferStaleScan()) return;
 
-			if (activeDeck?.id !== this.activeDeck?.id || activeDeck?.defaultSort !== this.activeDeck?.defaultSort) {
+			const prevDeck = this.activeDeck;
+			const switchedDeck =
+				Boolean(prevDeck) &&
+				(activeDeck?.id !== prevDeck?.id ||
+					normalizePath(activeDeck?.folderPath?.trim() ?? "") !==
+						normalizePath(prevDeck?.folderPath?.trim() ?? ""));
+			if (switchedDeck || activeDeck?.defaultSort !== prevDeck?.defaultSort) {
 				this.sortMode = activeDeck?.defaultSort ?? "newest";
 			}
-			if (activeDeck?.id !== this.activeDeck?.id) {
+			if (switchedDeck) {
 				this.lastPatternWarningKey = "";
 				const pendingTrash = this.undoStack;
 				this.writeQueue = this.writeQueue.then(() =>
@@ -784,14 +791,48 @@ export class SwipeTriageView extends ItemView {
 		}
 	}
 
-	private openCreateFolderModal(): void {
-		new CreateTriageFolderModal(
-			this.app,
-			this.plugin.vaultService,
-			(deck) => {
-				void this.plugin.selectScaffoldedDeck(deck).then(() => this.reloadDeck());
-			}
-		).open();
+	private openCreateFolderModal(initialFolderPath?: string): void {
+		this.plugin.openModal(new DeckSetupModal(this.app, this.plugin.vaultService, {
+			openModal: this.plugin.openModal,
+			initialFolderPath,
+			onSaved: async (deck, previousDeckId) => {
+				await this.plugin.selectScaffoldedDeck(deck, previousDeckId);
+				await this.reloadDeck();
+			},
+		}));
+	}
+
+	private openEditDeckModal(deck?: DeckConfig | null): void {
+		const target = deck ?? this.activeDeck;
+		if (!target) {
+			this.openCreateFolderModal();
+			return;
+		}
+		this.plugin.openModal(new DeckSetupModal(this.app, this.plugin.vaultService, {
+			openModal: this.plugin.openModal,
+			existingDeck: target,
+			onSaved: async (saved, previousDeckId) => {
+				await this.plugin.selectScaffoldedDeck(saved, previousDeckId);
+				await this.reloadDeck();
+			},
+		}));
+	}
+
+	private pickExistingFolderToSetup(): void {
+		this.plugin.openModal(new FolderSuggestModal(this.app, this.plugin.vaultService, {
+			placeholder: "Pick a folder from your vault to swipe...",
+			includeRoot: true,
+			showNoteCounts: true,
+			onChoose: (chosen) => {
+				const existingDeck =
+					this.plugin.vaultService.getExistingDeckConfig(chosen);
+				if (existingDeck) {
+					this.openEditDeckModal(existingDeck);
+				} else {
+					this.openCreateFolderModal(chosen);
+				}
+			},
+		}));
 	}
 
 	private openAiPromptModal(): void {
@@ -799,12 +840,12 @@ export class SwipeTriageView extends ItemView {
 			new Notice("Select or create a deck first.");
 			return;
 		}
-		new AiPromptModal(this.app, this.activeDeck).open();
+		this.plugin.openModal(new AiPromptModal(this.app, this.activeDeck));
 	}
 
 	private openTrashEmptyModal(): void {
 		if (!this.activeDeck) return;
-		new TrashEmptyFilesModal(
+		this.plugin.openModal(new TrashEmptyFilesModal(
 			this.app,
 			this.zeroCardFiles,
 			this.activeDeck,
@@ -812,7 +853,7 @@ export class SwipeTriageView extends ItemView {
 			() => {
 				void this.reloadDeck();
 			}
-		).open();
+		));
 	}
 
 	private cleanupPointerHandlers(): void {
@@ -1270,29 +1311,46 @@ export class SwipeTriageView extends ItemView {
 
 	private openMoreMenu(anchor: HTMLElement): void {
 		const menu = new Menu();
-		menu.addItem((item) =>
-			item
-				.setTitle("Copy AI prompt")
-				.setIcon("bot")
-				.setDisabled(!this.activeDeck)
-				.onClick(() => this.openAiPromptModal())
-		);
 
-		if (this.activeDeck?.deckFilePath) {
-			const deckFilePath = this.activeDeck.deckFilePath;
+		if (this.activeDeck) {
 			menu.addItem((item) =>
 				item
-					.setTitle("Open _deck.md")
+					.setTitle("Edit this deck...")
 					.setIcon("sliders-horizontal")
-					.onClick(() => {
-						void this.plugin.vaultService
-							.openFileByPath(deckFilePath)
-							.catch(() => new Notice("Could not open _deck.md."));
-					})
+					.onClick(() => this.openEditDeckModal())
 			);
 		}
 
+		menu.addItem((item) =>
+			item
+				.setTitle("Set up another folder...")
+				.setIcon("folder-plus")
+				.onClick(() => this.openCreateFolderModal())
+		);
+
+		menu.addItem((item) =>
+			item
+				.setTitle("Refresh deck")
+				.setIcon("refresh-cw")
+				.onClick(() => void this.reloadDeck())
+		);
+
 		if (this.activeDeck) {
+			menu.addSeparator();
+			if (this.activeDeck.deckFilePath) {
+				const deckFilePath = this.activeDeck.deckFilePath;
+				menu.addItem((item) =>
+					item
+						.setTitle("Open _deck.md")
+						.setIcon("file-text")
+						.onClick(() => {
+							void this.plugin.vaultService
+								.openFileByPath(deckFilePath)
+								.catch(() => new Notice("Could not open _deck.md."));
+						})
+				);
+			}
+
 			const sinkPaths = this.plugin.vaultService.getExistingSinkNotePaths(
 				this.activeDeck
 			);
@@ -1309,20 +1367,14 @@ export class SwipeTriageView extends ItemView {
 						})
 				);
 			}
-		}
 
-		menu.addItem((item) =>
-			item
-				.setTitle("New triage folder")
-				.setIcon("folder-plus")
-				.onClick(() => this.openCreateFolderModal())
-		);
-		menu.addItem((item) =>
-			item
-				.setTitle("Refresh deck")
-				.setIcon("refresh-cw")
-				.onClick(() => void this.reloadDeck())
-		);
+			menu.addItem((item) =>
+				item
+					.setTitle("Copy AI prompt")
+					.setIcon("bot")
+					.onClick(() => this.openAiPromptModal())
+			);
+		}
 
 		if (this.queue.length > 1) {
 			menu.addSeparator();
@@ -1342,7 +1394,7 @@ export class SwipeTriageView extends ItemView {
 				.setTitle("Keyboard shortcuts")
 				.setIcon("keyboard")
 				.onClick(() =>
-					new KeyboardShortcutsModal(this.app, this.activeDeck).open()
+					this.plugin.openModal(new KeyboardShortcutsModal(this.app, this.activeDeck))
 				)
 		);
 
@@ -1353,7 +1405,6 @@ export class SwipeTriageView extends ItemView {
 				item
 					.setTitle(`Trash ${emptyCount} empty digest notes`)
 					.setIcon("trash-2")
-					.setWarning(true)
 					.onClick(() => this.openTrashEmptyModal())
 			);
 		}
@@ -1708,24 +1759,52 @@ export class SwipeTriageView extends ItemView {
 	private renderSetupEmptyState(stage: HTMLElement): void {
 		const box = stage.createDiv({ cls: "st-empty-state" });
 		const iconEl = box.createDiv({ cls: "st-empty-icon" });
-		setIcon(iconEl, "folder-plus");
 
+		if (!this.activeDeck) {
+			setIcon(iconEl, "layers");
+			box.createEl("h2", {
+				cls: "st-empty-title",
+				text: "Set up your first swipe deck",
+			});
+			box.createEl("p", {
+				cls: "st-empty-subtitle",
+				text: "Pick any folder in your vault to swipe through its notes, or create a new folder to try it out. You choose what each swipe is called and where items go.",
+			});
+
+			const actions = box.createDiv({ cls: "st-empty-actions" });
+			const pickBtn = actions.createEl("button", {
+				cls: "mod-cta",
+				text: "Pick a folder from vault",
+			});
+			pickBtn.addEventListener("click", () => this.pickExistingFolderToSetup());
+
+			const newBtn = actions.createEl("button", {
+				text: "Create a new folder",
+			});
+			newBtn.addEventListener("click", () => this.openCreateFolderModal());
+			return;
+		}
+
+		setIcon(iconEl, "folder-plus");
 		box.createEl("h2", {
 			cls: "st-empty-title",
-			text: this.activeDeck
-				? `Folder "${this.activeDeck.folderPath || "/"}" not found`
-				: "No triage decks configured",
+			text: `Folder "${this.activeDeck.folderPath || "/"}" not found`,
 		});
 
 		box.createEl("p", {
 			cls: "st-empty-subtitle",
-			text: "Create a plug-and-play triage folder with _deck.md and starter cards, or point a deck to an existing folder in plugin settings.",
+			text: "This deck's folder doesn't exist yet or was moved. Edit the deck to pick a folder, or set up another folder.",
 		});
 
 		const actions = box.createDiv({ cls: "st-empty-actions" });
-		const createBtn = actions.createEl("button", {
+		const editBtn = actions.createEl("button", {
 			cls: "mod-cta",
-			text: "Create triage folder",
+			text: "Edit deck",
+		});
+		editBtn.addEventListener("click", () => this.openEditDeckModal());
+
+		const createBtn = actions.createEl("button", {
+			text: "Set up another folder",
 		});
 		createBtn.addEventListener("click", () => this.openCreateFolderModal());
 
@@ -1812,6 +1891,11 @@ export class SwipeTriageView extends ItemView {
 						.catch(() => new Notice(`Could not open ${leafName}.`));
 				});
 			}
+		}
+
+		if (deck) {
+			const editBtn = actions.createEl("button", { text: "Edit deck" });
+			editBtn.addEventListener("click", () => this.openEditDeckModal());
 		}
 
 		const promptBtn = actions.createEl("button", { text: "Copy AI prompt" });

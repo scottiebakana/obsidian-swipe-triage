@@ -43,13 +43,11 @@ export function createDeckFromPreset(
 	idOverride?: string
 ): DeckConfig {
 	const meta = PRESET_LIST.find((p) => p.id === preset) ?? PRESET_LIST[0];
-	const folder = (folderPath?.trim() || meta.defaultFolder).replace(
-		/^\/+|\/+$/g,
-		""
-	);
+	const rawFolder = folderPath === undefined ? meta.defaultFolder : folderPath;
+	const folder = rawFolder.trim().replace(/^\/+|\/+$/g, "");
 	const id =
 		idOverride ??
-		`${preset}-${folder.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+		`${preset}-${(folder || "__root__").toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
 
 	if (preset === "ai-digest") {
 		return {
@@ -90,6 +88,7 @@ export function createDeckFromPreset(
 					color: "green",
 					action: "append-note",
 					targetNote: joinVaultPath(folder, "saved.md"),
+					targetNoteSpec: "./saved.md",
 					targetHeading: "## Saved items",
 				},
 			},
@@ -117,6 +116,7 @@ export function createDeckFromPreset(
 					color: "red",
 					action: "move",
 					targetFolder: joinVaultPath(folder, "Dropped"),
+					targetFolderSpec: "./Dropped",
 				},
 				down: {
 					label: "Later",
@@ -130,6 +130,7 @@ export function createDeckFromPreset(
 					color: "blue",
 					action: "move",
 					targetFolder: joinVaultPath(folder, "Read"),
+					targetFolderSpec: "./Read",
 				},
 				right: {
 					label: "Star",
@@ -137,6 +138,7 @@ export function createDeckFromPreset(
 					color: "green",
 					action: "append-note",
 					targetNote: joinVaultPath(folder, "favorites.md"),
+					targetNoteSpec: "./favorites.md",
 					targetHeading: "## Starred",
 				},
 			},
@@ -164,6 +166,7 @@ export function createDeckFromPreset(
 				color: "red",
 				action: "move",
 				targetFolder: joinVaultPath(folder, "Dismissed"),
+				targetFolderSpec: "./Dismissed",
 			},
 			down: {
 				label: "Someday",
@@ -171,6 +174,7 @@ export function createDeckFromPreset(
 				color: "orange",
 				action: "move",
 				targetFolder: joinVaultPath(folder, "Someday"),
+				targetFolderSpec: "./Someday",
 			},
 			up: {
 				label: "Archive",
@@ -178,6 +182,7 @@ export function createDeckFromPreset(
 				color: "blue",
 				action: "move",
 				targetFolder: joinVaultPath(folder, "Archive"),
+				targetFolderSpec: "./Archive",
 			},
 			right: {
 				label: "Keep",
@@ -185,21 +190,16 @@ export function createDeckFromPreset(
 				color: "green",
 				action: "move",
 				targetFolder: joinVaultPath(folder, "Keep"),
+				targetFolderSpec: "./Keep",
 			},
 		},
 	};
 }
 
 export function createDefaultSettings(): SwipeTriageSettings {
-	const inboxDeck = createDeckFromPreset(
-		"inbox",
-		"Triage-Inbox",
-		"Inbox triage",
-		"default-inbox"
-	);
 	return {
-		activeDeckId: inboxDeck.id,
+		activeDeckId: "",
 		autoDiscoverDeckFiles: true,
-		decks: [inboxDeck],
+		decks: [],
 	};
 }

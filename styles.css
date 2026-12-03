@@ -1268,6 +1268,423 @@
 	margin-bottom: 8px;
 }
 
+/* ── Visual Deck Setup & Editor Modal ────────────────────────────────────── */
+
+.st-setup-modal-container {
+	width: min(620px, 94vw);
+	max-width: 620px;
+}
+
+.st-setup-modal {
+	display: flex;
+	flex-direction: column;
+}
+
+.st-setup-modal-body {
+	flex: 1 1 auto;
+	padding-bottom: 12px;
+}
+
+.st-modal-footer {
+	position: sticky;
+	bottom: 0;
+	z-index: 4;
+	background: var(--modal-background, var(--background-primary));
+	border-top: 1px solid var(--background-modifier-border);
+	margin: 4px -4px -4px;
+	padding: 10px 4px max(4px, env(safe-area-inset-bottom));
+}
+
+.st-modal-footer .st-modal-actions {
+	margin-top: 0;
+}
+
+.st-modal-footer .st-settings-error {
+	margin: 0 0 8px;
+}
+
+.st-swipe-editor-details {
+	margin: 6px 0 12px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-secondary);
+	padding: 10px 12px;
+}
+
+.st-swipe-editor-details[open] .st-how-chevron {
+	transform: rotate(90deg);
+}
+
+.st-swipe-editor-details .st-dir-editor-list {
+	margin: 10px 0 2px;
+}
+
+.st-swipe-editor-details .st-dir-card {
+	background: var(--background-primary);
+}
+
+.st-setup-modal .st-folder-picker-setting .setting-item-control {
+	flex-wrap: nowrap;
+	gap: 6px;
+}
+
+.st-setup-modal .st-folder-picker-setting input[type="text"] {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.st-folder-status {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin: -4px 0 12px;
+}
+
+.st-folder-pill {
+	display: inline-flex;
+	align-items: center;
+	font-size: var(--font-ui-smaller);
+	font-weight: 500;
+	padding: 3px 10px;
+	border-radius: 999px;
+	background: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	color: var(--text-muted);
+}
+
+.st-folder-pill--ready {
+	color: var(--color-green);
+	border-color: color-mix(in srgb, var(--color-green) 42%, var(--background-modifier-border));
+	background: color-mix(in srgb, var(--color-green) 11%, var(--background-secondary));
+}
+
+.st-folder-pill--warn {
+	color: var(--color-red);
+	border-color: color-mix(in srgb, var(--color-red) 45%, var(--background-modifier-border));
+	background: color-mix(in srgb, var(--color-red) 10%, var(--background-secondary));
+}
+
+.st-template-section {
+	margin: 8px 0 14px;
+}
+
+.st-template-label {
+	font-size: var(--font-ui-smaller);
+	font-weight: 600;
+	color: var(--text-muted);
+	margin-bottom: 6px;
+}
+
+.st-template-pills {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 8px;
+}
+
+.st-setup-modal button.st-template-pill {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	justify-content: center;
+	gap: 2px;
+	padding: 9px 11px;
+	height: auto;
+	text-align: left;
+	border-radius: var(--radius-m);
+	border: 1px solid var(--background-modifier-border);
+	background: var(--background-secondary);
+	color: var(--text-normal);
+	box-shadow: none;
+	cursor: pointer;
+	transition: border-color 130ms ease, background-color 130ms ease;
+}
+
+.st-setup-modal button.st-template-pill:hover {
+	background: var(--background-modifier-hover);
+}
+
+.st-setup-modal button.st-template-pill.is-active {
+	border-color: var(--interactive-accent);
+	background: color-mix(in srgb, var(--interactive-accent) 13%, var(--background-secondary));
+}
+
+.st-template-pill-title {
+	font-size: var(--font-ui-small);
+	font-weight: 600;
+	line-height: 1.25;
+}
+
+.st-template-pill-sub {
+	font-size: 11px;
+	color: var(--text-muted);
+	line-height: 1.3;
+}
+
+.st-setup-section-heading {
+	border-top: 1px solid var(--background-modifier-border);
+	padding-top: 14px;
+	margin-top: 6px;
+}
+
+.st-dir-editor-list {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	margin: 4px 0 14px;
+}
+
+.st-dir-card {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 12px 13px;
+	border-radius: var(--radius-m);
+	border: 1px solid var(--background-modifier-border);
+	border-left: 3px solid var(--st-accent, var(--interactive-accent));
+	background: var(--background-secondary);
+}
+
+.st-dir-card-header {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.st-dir-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	font-size: var(--font-ui-smaller);
+	font-weight: 700;
+	color: var(--st-accent, var(--text-normal));
+	min-width: 96px;
+	flex-shrink: 0;
+}
+
+.st-dir-badge-arrow {
+	font-size: 1.15em;
+	line-height: 1;
+}
+
+.st-setup-modal input.st-dir-label-input {
+	flex: 1 1 130px;
+	min-width: 0;
+	font-weight: 600;
+}
+
+.st-color-swatches {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	flex-shrink: 0;
+}
+
+.st-setup-modal button.st-color-swatch {
+	width: 24px;
+	height: 24px;
+	min-width: 24px;
+	padding: 0;
+	border-radius: 50%;
+	border: 2px solid transparent;
+	background: transparent;
+	box-shadow: none;
+	cursor: pointer;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	position: relative;
+}
+
+.st-setup-modal button.st-color-swatch::before {
+	content: "";
+	width: 14px;
+	height: 14px;
+	border-radius: 50%;
+	background: var(--st-accent, var(--text-muted));
+	transition: transform 120ms ease;
+}
+
+.st-setup-modal button.st-color-swatch:hover::before {
+	transform: scale(1.15);
+}
+
+.st-setup-modal button.st-color-swatch.is-selected {
+	border-color: var(--st-accent, var(--text-normal));
+	background: color-mix(in srgb, var(--st-accent, var(--text-normal)) 18%, var(--background-primary));
+}
+
+.st-dir-card-controls {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+	gap: 8px 10px;
+	align-items: start;
+}
+
+.st-dir-dest-wrap {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	min-width: 0;
+}
+
+.st-dir-field {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	min-width: 0;
+}
+
+.st-dir-field-label {
+	font-size: 11px;
+	font-weight: 600;
+	color: var(--text-muted);
+}
+
+.st-setup-modal select.st-dir-select {
+	width: 100%;
+	min-width: 0;
+}
+
+.st-input-with-btn {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.st-input-with-btn input[type="text"] {
+	flex: 1 1 auto;
+	min-width: 0;
+	width: 100%;
+}
+
+.st-setup-modal button.st-browse-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	flex-shrink: 0;
+	white-space: nowrap;
+	padding: 0 10px;
+}
+
+.st-browse-btn-icon {
+	display: inline-flex;
+	align-items: center;
+}
+
+.st-browse-btn-icon svg {
+	width: 14px;
+	height: 14px;
+}
+
+.st-dir-hint {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	line-height: 1.45;
+	padding-top: 18px;
+}
+
+.st-advanced-details {
+	margin: 12px 0 4px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-secondary);
+	padding: 10px 12px;
+}
+
+.st-advanced-summary {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	cursor: pointer;
+	font-size: var(--font-ui-small);
+	font-weight: 600;
+	color: var(--text-normal);
+	list-style: none;
+	user-select: none;
+}
+
+.st-advanced-summary::-webkit-details-marker {
+	display: none;
+}
+
+.st-advanced-details[open] .st-how-chevron {
+	transform: rotate(90deg);
+}
+
+.st-advanced-body {
+	margin-top: 10px;
+	padding-top: 8px;
+	border-top: 1px solid var(--background-modifier-border);
+}
+
+.st-advanced-body .setting-item:first-child {
+	border-top: none;
+	padding-top: 4px;
+}
+
+/* ── Folder & Note Picker Suggestions ────────────────────────────────────── */
+
+.st-suggest-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+}
+
+.st-suggest-icon {
+	display: inline-flex;
+	align-items: center;
+	color: var(--text-muted);
+	flex-shrink: 0;
+}
+
+.st-suggest-icon svg {
+	width: 15px;
+	height: 15px;
+}
+
+.st-suggest-title {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.st-suggest-meta {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+
+@media (max-width: 560px) {
+	.st-template-pills {
+		grid-template-columns: 1fr;
+	}
+
+	.st-dir-card-controls {
+		grid-template-columns: 1fr;
+	}
+
+	.st-dir-hint {
+		padding-top: 0;
+	}
+
+	.st-setup-modal .st-folder-picker-setting {
+		flex-direction: column;
+		align-items: stretch;
+	}
+
+	.st-setup-modal .st-folder-picker-setting .setting-item-control {
+		width: 100%;
+		margin-top: 8px;
+	}
+}
+
 /* ── Reduced Motion ──────────────────────────────────────────────────────── */
 
 @media (prefers-reduced-motion: reduce) {
@@ -1280,7 +1697,9 @@
 	.st-progress-fill,
 	.st-stamp,
 	.st-shell button.st-sort-btn,
-	.st-shell button.st-icon-btn {
+	.st-shell button.st-icon-btn,
+	.st-setup-modal button.st-template-pill,
+	.st-setup-modal button.st-color-swatch::before {
 		transition: none;
 	}
 
@@ -1305,8 +1724,28 @@
 
 	.st-shell button.st-sort-btn,
 	.st-how-summary,
-	.st-source-link {
+	.st-source-link,
+	.st-advanced-summary {
 		min-height: 44px;
+	}
+
+	.st-setup-modal button.st-browse-btn,
+	.st-setup-modal button.st-template-pill,
+	.st-setup-modal select.st-dir-select,
+	.st-setup-modal input.st-dir-label-input,
+	.st-input-with-btn input[type="text"] {
+		min-height: 40px;
+	}
+
+	.st-setup-modal button.st-color-swatch {
+		width: 32px;
+		height: 32px;
+		min-width: 32px;
+	}
+
+	.st-setup-modal button.st-color-swatch::before {
+		width: 18px;
+		height: 18px;
 	}
 
 	.st-action-bar {

@@ -1,7 +1,7 @@
-import { Notice, Plugin, TFolder, WorkspaceLeaf, normalizePath } from "obsidian";
+import { type Modal, Notice, Plugin, TFolder, WorkspaceLeaf, normalizePath } from "obsidian";
 import {
 	AiPromptModal,
-	CreateTriageFolderModal,
+	DeckSetupModal,
 	TrashEmptyFilesModal,
 } from "./modals";
 import { createDefaultSettings } from "./presets";
@@ -13,6 +13,27 @@ import { SwipeTriageView, VIEW_TYPE_SWIPE_TRIAGE } from "./view";
 export default class SwipeTriagePlugin extends Plugin {
 	settings: SwipeTriageSettings = createDefaultSettings();
 	vaultService!: SwipeTriageVaultService;
+	private openModals = new Set<Modal>();
+	private unloaded = false;
+
+	openModal = (modal: Modal): void => {
+		if (this.unloaded) return;
+		const onClose = modal.onClose.bind(modal);
+		modal.onClose = () => {
+			this.openModals.delete(modal);
+			onClose();
+		};
+		this.openModals.add(modal);
+		modal.open();
+	};
+
+	onunload(): void {
+		this.unloaded = true;
+		for (const modal of this.openModals) {
+			modal.close();
+		}
+		this.openModals.clear();
+	}
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
@@ -42,18 +63,22 @@ export default class SwipeTriagePlugin extends Plugin {
 
 		this.addCommand({
 			id: "create-triage-folder",
-			name: "Create triage folder",
+			name: "Set up a swipe folder",
 			callback: () => {
-				new CreateTriageFolderModal(
-					this.app,
-					this.vaultService,
-					(deck) => {
-						void this.selectScaffoldedDeck(deck).then(async () => {
-							await this.activateView();
-							this.refreshOpenViews();
-						});
-					}
-				).open();
+				this.openDeckSetupModal();
+			},
+		});
+
+		this.addCommand({
+			id: "edit-active-deck",
+			name: "Edit active deck",
+			callback: () => {
+				const deck = this.resolveActiveDeck();
+				if (!deck) {
+					this.openDeckSetupModal();
+					return;
+				}
+				this.openDeckSetupModal({ existingDeck: deck });
 			},
 		});
 
@@ -63,10 +88,10 @@ export default class SwipeTriagePlugin extends Plugin {
 			callback: () => {
 				const deck = this.resolveActiveDeck();
 				if (!deck) {
-					new Notice("No triage deck found. Create a triage folder first.");
+					new Notice("No triage deck found. Set up a swipe folder first.");
 					return;
 				}
-				new AiPromptModal(this.app, deck).open();
+				this.openModal(new AiPromptModal(this.app, deck));
 			},
 		});
 
@@ -83,13 +108,13 @@ export default class SwipeTriagePlugin extends Plugin {
 				}
 				try {
 					const scan = await this.vaultService.scanDeck(deck);
-					new TrashEmptyFilesModal(
+					this.openModal(new TrashEmptyFilesModal(
 						this.app,
 						scan.zeroCardFiles,
 						deck,
 						this.vaultService,
 						() => this.refreshOpenViews()
-					).open();
+					));
 				} catch (err) {
 					console.error("Swipe Triage: failed scanning empty digests", err);
 					new Notice("Could not scan deck folder.");
@@ -121,23 +146,21 @@ export default class SwipeTriagePlugin extends Plugin {
 								});
 							})
 					);
+					menu.addItem((item) =>
+						item
+							.setTitle("Edit Swipe Triage deck")
+							.setIcon("sliders-horizontal")
+							.onClick(() => {
+								this.openDeckSetupModal({ existingDeck: matchingDeck });
+							})
+					);
 				} else if (!file.isRoot()) {
 					menu.addItem((item) =>
 						item
-							.setTitle("Create Swipe Triage deck here")
+							.setTitle("Set up Swipe Triage here")
 							.setIcon("layers")
 							.onClick(() => {
-								new CreateTriageFolderModal(
-									this.app,
-									this.vaultService,
-									(deck) => {
-										void this.selectScaffoldedDeck(deck).then(async () => {
-											await this.activateView();
-											this.refreshOpenViews();
-										});
-									},
-									folderPath
-								).open();
+								this.openDeckSetupModal({ initialFolderPath: folderPath });
 							})
 					);
 				}
@@ -145,6 +168,22 @@ export default class SwipeTriagePlugin extends Plugin {
 		);
 
 		this.addSettingTab(new SwipeTriageSettingTab(this.app, this));
+	}
+
+	openDeckSetupModal(options?: {
+		existingDeck?: DeckConfig;
+		initialFolderPath?: string;
+	}): void {
+		this.openModal(new DeckSetupModal(this.app, this.vaultService, {
+			openModal: this.openModal,
+			existingDeck: options?.existingDeck,
+			initialFolderPath: options?.initialFolderPath,
+			onSaved: async (deck, previousDeckId) => {
+				await this.selectScaffoldedDeck(deck, previousDeckId);
+				await this.activateView();
+				this.refreshOpenViews();
+			},
+		}));
 	}
 
 	async loadSettings(): Promise<void> {
@@ -167,12 +206,40 @@ export default class SwipeTriagePlugin extends Plugin {
 		await this.saveData(this.settings);
 	}
 
-	async selectScaffoldedDeck(deck: DeckConfig): Promise<void> {
+	async selectScaffoldedDeck(
+		deck: DeckConfig,
+		previousDeckId?: string
+	): Promise<void> {
+		if (previousDeckId) {
+			const prevIdx = this.settings.decks.findIndex(
+				(item) => item.id === previousDeckId
+			);
+			if (prevIdx !== -1) {
+				// Preserve explicit registration and stable deck ID so editing never triggers a deck switch or hides the deck if discovery is turned off
+				this.settings.decks[prevIdx] = {
+					...deck,
+					id: previousDeckId,
+				};
+				this.settings.activeDeckId = previousDeckId;
+				await this.saveSettings();
+				return;
+			}
+		}
+
+		const normFolder = normalizePath(deck.folderPath.trim());
 		const existing = this.vaultService.getAllDecks(this.settings).find(
-			(item) => normalizePath(item.folderPath) === normalizePath(deck.folderPath)
+			(item) => normalizePath(item.folderPath.trim()) === normFolder
 		);
 		const selected = existing?.id ?? deck.id;
-		if (!this.settings.autoDiscoverDeckFiles && !existing) {
+		const savedIdx = this.settings.decks.findIndex(
+			(item) => normalizePath(item.folderPath.trim()) === normFolder
+		);
+		if (savedIdx !== -1) {
+			this.settings.decks[savedIdx] = {
+				...deck,
+				id: this.settings.decks[savedIdx].id,
+			};
+		} else if (!this.settings.autoDiscoverDeckFiles) {
 			this.settings.decks.push(deck);
 		}
 		this.settings.activeDeckId = selected;
@@ -187,6 +254,7 @@ export default class SwipeTriagePlugin extends Plugin {
 	}
 
 	async activateView(): Promise<void> {
+		if (this.unloaded) return;
 		const { workspace } = this.app;
 		let leaf: WorkspaceLeaf | null = null;
 		const existingLeaves = workspace.getLeavesOfType(VIEW_TYPE_SWIPE_TRIAGE);
@@ -207,6 +275,7 @@ export default class SwipeTriagePlugin extends Plugin {
 	}
 
 	refreshOpenViews(): void {
+		if (this.unloaded) return;
 		const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_SWIPE_TRIAGE);
 		for (const leaf of leaves) {
 			if (leaf.view instanceof SwipeTriageView) {

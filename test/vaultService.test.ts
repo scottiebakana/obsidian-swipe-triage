@@ -645,3 +645,325 @@ test("digest reviewed status preserves UTF-8 BOM, quoted status keys, and nested
 	await service.undoSwipe(quotedUndo);
 	assert.equal(fake.readRaw("AI-Digest/quoted.md"), quoted);
 });
+
+test("listVaultFolders, getFolderSummary, and listVaultNotes report vault structure accurately", () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+
+	fake.seedFile("Inbox/a.md", "# A\n");
+	fake.seedFile("Inbox/b.md", "# B\n");
+	fake.seedFile("Inbox/_deck.md", "---\nswipe-triage: true\n---\n");
+	fake.seedFile("Projects/Alpha/plan.md", "# Plan\n");
+	fake.seedFile("RootNote.md", "# Root\n");
+
+	const folders = service.listVaultFolders();
+	assert.deepEqual(
+		folders.map((f) => [f.path, f.noteCount, f.hasDeckFile]),
+		[
+			["Inbox", 2, true],
+			["Projects", 0, false],
+			["Projects/Alpha", 1, false],
+		]
+	);
+
+	assert.deepEqual(service.getFolderSummary("Inbox"), {
+		path: "Inbox",
+		name: "Inbox",
+		noteCount: 2,
+		hasDeckFile: true,
+	});
+	assert.equal(service.getFolderSummary("Does-Not-Exist"), null);
+	assert.equal(service.getFolderSummary("../Outside"), null);
+
+	assert.deepEqual(service.listVaultNotes(), [
+		"Inbox/a.md",
+		"Inbox/b.md",
+		"Projects/Alpha/plan.md",
+		"RootNote.md",
+	]);
+});
+
+test("saveDeckConfig writes custom swipe actions, creates folders and sink notes, and beats stale metadata cache", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+
+	fake.seedFile("00 Inbox/real-note.md", "# Real note\n\nBody.\n");
+	const customDeck = createDeckFromPreset("inbox", "00 Inbox", "My Inbox");
+	customDeck.directions.right = {
+		label: "Projects",
+		verdict: "projects",
+		color: "purple",
+		action: "move",
+		targetFolder: "01 Projects/Active",
+	};
+	customDeck.directions.up = {
+		label: "Star",
+		verdict: "starred",
+		color: "green",
+		action: "append-note",
+		targetNote: "Lists/Starred",
+		targetHeading: "Starred Notes",
+	};
+	customDeck.directions.left = {
+		label: "Trash",
+		verdict: "trash",
+		color: "red",
+		action: "trash",
+	};
+
+	const saved = await service.saveDeckConfig(customDeck, {
+		overwriteDeckFile: false,
+		includeSamples: false,
+		createTargets: true,
+	});
+
+	assert.equal(saved.deckFilePath, "00 Inbox/_deck.md");
+	assert.equal(saved.directions.right.targetFolder, "01 Projects/Active");
+	assert.equal(saved.directions.up.targetNote, "Lists/Starred.md");
+	assert.equal(saved.directions.up.targetHeading, "## Starred Notes");
+
+	// Destination folders and sink notes created automatically
+	assert.ok(fake.vault.getAbstractFileByPath("01 Projects/Active"));
+	assert.ok(fake.vault.getAbstractFileByPath("00 Inbox/Someday"));
+	assert.match(fake.readRaw("Lists/Starred.md") ?? "", /## Starred Notes/);
+
+	// Written _deck.md uses portable ./ for subfolders and vault path for external targets
+	const deckYaml = fake.readRaw("00 Inbox/_deck.md") ?? "";
+	assert.ok(deckYaml.includes('target_folder: "01 Projects/Active"'));
+	assert.ok(deckYaml.includes('target_folder: "./Someday"'));
+	assert.ok(deckYaml.includes('target_note: "Lists/Starred.md"'));
+	assert.ok(deckYaml.includes('target_heading: "## Starred Notes"'));
+
+	// Simulate stale metadataCache returning the exact old cache object immediately after an edit
+	const deckFile = fake.vault.getAbstractFileByPath("00 Inbox/_deck.md");
+	assert.ok(deckFile);
+	const staleCacheObj = {
+		frontmatter: {
+			"swipe-triage": true,
+			name: "My Inbox",
+			mode: "notes",
+		},
+	};
+	const origGetCache = fake.metadataCache.getFileCache;
+	fake.metadataCache.getFileCache = () => staleCacheObj;
+
+	const editedDeck = { ...saved, name: "Renamed Inbox" };
+	await service.saveDeckConfig(editedDeck, {
+		overwriteDeckFile: true,
+		includeSamples: false,
+		createTargets: true,
+	});
+
+	const immediate = service.getExistingDeckConfig("00 Inbox");
+	assert.equal(immediate?.name, "Renamed Inbox");
+
+	// Restore live metadataCache and confirm disk matches
+	fake.metadataCache.getFileCache = origGetCache;
+	assert.equal(service.getExistingDeckConfig("00 Inbox")?.name, "Renamed Inbox");
+});
+
+test("editing an existing _deck.md patches only plugin properties and preserves handwritten Markdown and custom properties", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+
+	const handEdited = [
+		"---",
+		"swipe-triage: true",
+		'name: "Original"',
+		"mode: notes",
+		"custom_owner: scott",
+		"---",
+		"",
+		"# My Handwritten Deck Notes",
+		"",
+		"Keep this paragraph intact forever!",
+		"",
+	].join("\n");
+	fake.seedFile("Notes/_deck.md", handEdited);
+
+	const deck = service.getExistingDeckConfig("Notes")!;
+	assert.equal(deck.name, "Original");
+	deck.directions.right.color = "purple";
+	deck.name = "Updated Name";
+
+	await service.saveDeckConfig(deck, {
+		overwriteDeckFile: true,
+		patchExistingFile: true,
+		includeSamples: false,
+		createTargets: true,
+	});
+
+	const after = fake.readRaw("Notes/_deck.md") ?? "";
+	assert.ok(after.includes("custom_owner: scott"));
+	assert.ok(after.includes("# My Handwritten Deck Notes"));
+	assert.ok(after.includes("Keep this paragraph intact forever!"));
+	assert.equal(service.getExistingDeckConfig("Notes")?.name, "Updated Name");
+	assert.equal(service.getExistingDeckConfig("Notes")?.directions.right.color, "purple");
+});
+
+test("delayed metadataCache update (A -> B -> C) never restores stale B over fresh C, while an external edit wins", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+
+	const deckA = createDeckFromPreset("inbox", "Inbox", "Deck A");
+	await service.saveDeckConfig(deckA, { overwriteDeckFile: false, createTargets: false });
+
+	const cacheA = {
+		frontmatter: { "swipe-triage": true, name: "Deck A", mode: "notes" },
+	};
+	const cacheB = {
+		frontmatter: { "swipe-triage": true, name: "Deck B", mode: "notes" },
+	};
+	const origGetCache = fake.metadataCache.getFileCache;
+	fake.metadataCache.getFileCache = () => cacheA;
+
+	const deckB = { ...deckA, name: "Deck B" };
+	await service.saveDeckConfig(deckB, { overwriteDeckFile: true, patchExistingFile: true, createTargets: false });
+
+	const deckC = { ...deckA, name: "Deck C" };
+	await service.saveDeckConfig(deckC, { overwriteDeckFile: true, patchExistingFile: true, createTargets: false });
+
+	// Cache still has A -> must return C
+	assert.equal(service.getExistingDeckConfig("Inbox")?.name, "Deck C");
+	// Delayed metadata update for B arrives -> must STILL return C, not revert to B!
+	fake.metadataCache.getFileCache = () => cacheB;
+	assert.equal(service.getExistingDeckConfig("Inbox")?.name, "Deck C");
+
+	// Cache catches up to live C
+	fake.metadataCache.getFileCache = origGetCache;
+	assert.equal(service.getExistingDeckConfig("Inbox")?.name, "Deck C");
+
+	// External edit bumps mtime -> immediately wins
+	fake.seedFile(
+		"Inbox/_deck.md",
+		'---\nswipe-triage: true\nname: "External D"\nmode: notes\n---\n'
+	);
+	assert.equal(service.getExistingDeckConfig("Inbox")?.name, "External D");
+});
+
+test("renaming a deck folder invalidates freshDeckFiles cache and resolves the new folder path", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+
+	const deck = createDeckFromPreset("inbox", "Inbox", "My Inbox");
+	await service.saveDeckConfig(deck, {
+		overwriteDeckFile: false,
+		createTargets: false,
+	});
+
+	// Rename the folder/file without reading the deck first (mtime stays unchanged)
+	const deckFile = fake.vault.getAbstractFileByPath("Inbox/_deck.md");
+	assert.ok(deckFile);
+	await fake.fileManager.renameFile(deckFile as never, "Inbox2/_deck.md");
+
+	const decks = service.getAllDecks({
+		activeDeckId: "",
+		autoDiscoverDeckFiles: true,
+		decks: [],
+	});
+	assert.equal(decks.length, 1);
+	assert.equal(decks[0].folderPath, "Inbox2");
+	assert.equal(decks[0].deckFilePath, "Inbox2/_deck.md");
+	assert.equal(decks[0].directions.right.targetFolder, "Inbox2/Keep");
+});
+
+test("vault root scaffolding and moving notes to vault root '/' round-trip cleanly", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+
+	const rootDeck = await service.scaffoldTriageFolder("/", "inbox", "Root Deck", false);
+	assert.equal(rootDeck.folderPath, "");
+	assert.equal(rootDeck.deckFilePath, "_deck.md");
+	assert.ok(fake.readRaw("_deck.md"));
+	assert.equal(fake.readRaw("Triage-Inbox/_deck.md"), undefined);
+
+	// Move a note from Inbox/ to vault root "/" and undo back to Inbox/
+	const inboxDeck = createDeckFromPreset("inbox", "Inbox", "Inbox");
+	inboxDeck.directions.right.targetFolder = "/";
+	inboxDeck.directions.right.targetFolderSpec = "/";
+	fake.seedFile("Inbox/promote.md", "---\ntitle: Promote\n---\nBody\n");
+	const [card] = (await service.scanDeck(inboxDeck)).pendingCards;
+
+	const undo = await service.applySwipe(inboxDeck, card, "right");
+	assert.equal(undo.movedToPath, "promote.md");
+	assert.ok(fake.readRaw("promote.md"));
+	assert.equal(fake.readRaw("Inbox/promote.md"), undefined);
+
+	await service.undoSwipe(undo);
+	assert.ok(fake.readRaw("Inbox/promote.md"));
+	assert.equal(fake.readRaw("promote.md"), undefined);
+});
+
+test("saveDeckConfig rejects folder collisions, reserved _deck.md targets, and invalid regexes before mutating the vault", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+
+	fake.seedFile("Lists/Existing.md/child.md", "folder collision");
+	fake.seedFile("BlockingFile", "file blocking folder");
+
+	// Folder collision at sink note path
+	const badSink = createDeckFromPreset("reading-queue", "NewDeck", "NewDeck");
+	badSink.directions.right.targetNote = "Lists/Existing.md";
+	await assert.rejects(
+		() => service.saveDeckConfig(badSink, { createTargets: true }),
+		/folder already exists/i
+	);
+	assert.equal(fake.vault.getAbstractFileByPath("NewDeck"), null);
+
+	// Reserved _deck.md as sink note
+	const badDeckSink = createDeckFromPreset("reading-queue", "NewDeck", "NewDeck");
+	badDeckSink.directions.right.targetNote = "NewDeck/_deck.md";
+	await assert.rejects(
+		() => service.saveDeckConfig(badDeckSink, { createTargets: true }),
+		/reserved for deck configuration/i
+	);
+	assert.equal(fake.vault.getAbstractFileByPath("NewDeck"), null);
+
+	// File blocking destination folder path
+	const badMove = createDeckFromPreset("inbox", "NewDeck", "NewDeck");
+	badMove.directions.right.targetFolder = "BlockingFile/Sub";
+	await assert.rejects(
+		() => service.saveDeckConfig(badMove, { createTargets: true }),
+		/file already exists/i
+	);
+	assert.equal(fake.vault.getAbstractFileByPath("NewDeck"), null);
+
+	// Future destinations can conflict even when none exist yet.
+	const conflictingTargets = createDeckFromPreset("reading-queue", "NewDeck", "NewDeck");
+	conflictingTargets.directions.right.targetNote = "Future.md";
+	conflictingTargets.directions.up.targetFolder = "Future.md/Subfolder";
+	await assert.rejects(
+		() => service.saveDeckConfig(conflictingTargets),
+		/needed as both a note and a folder/i
+	);
+	assert.equal(fake.vault.getAbstractFileByPath("NewDeck"), null);
+	assert.equal(fake.vault.getAbstractFileByPath("Future.md"), null);
+
+	// Invalid regex rejected before creating folder
+	const badRegex = createDeckFromPreset("inbox", "NewDeck", "NewDeck");
+	badRegex.excludePattern = "[unclosed";
+	await assert.rejects(() => service.saveDeckConfig(badRegex, { createTargets: true }));
+	assert.equal(fake.vault.getAbstractFileByPath("NewDeck"), null);
+});
+
+test("sample card write failure is best-effort and does not fail deck setup", async (t) => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	t.mock.method(console, "warn", () => {});
+
+	const deck = createDeckFromPreset("inbox", "Starter", "Starter");
+	fake.failCreateForPath = "Starter/Welcome to Swipe Triage.md";
+
+	const warnings: string[] = [];
+	const saved = await service.saveDeckConfig(deck, {
+		overwriteDeckFile: false,
+		includeSamples: true,
+		createTargets: true,
+		onWarning: (msg) => warnings.push(msg),
+	});
+	fake.failCreateForPath = null;
+
+	assert.equal(saved.deckFilePath, "Starter/_deck.md");
+	assert.ok(fake.readRaw("Starter/_deck.md"));
+	assert.equal(warnings.length, 1);
+});

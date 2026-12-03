@@ -47,7 +47,11 @@ export interface DirectionConfig {
 	color: DirectionColor;
 	action: DirectionActionType;
 	targetFolder?: string;
+	/** User's written path form (e.g. "./Keep", "Inbox/Keep", or "/") preserved when serializing `_deck.md`. */
+	targetFolderSpec?: string;
 	targetNote?: string;
+	/** User's written note path form (e.g. "./saved.md" or "Lists/saved.md") preserved when serializing `_deck.md`. */
+	targetNoteSpec?: string;
 	targetHeading?: string;
 }
 

@@ -13,6 +13,11 @@ import type {
 
 export const DECK_CONFIG_FILENAME = "_deck.md";
 
+export function deckFileId(folderPath: string): string {
+	// Keep the root's existing ID and distinguish a real folder with that name.
+	return `deck-file:${folderPath === "__root__" ? "/__root__" : folderPath || "__root__"}`;
+}
+
 const VALID_COLORS = new Set<DirectionColor>([
 	"red",
 	"orange",
@@ -48,20 +53,54 @@ function asRecord(val: unknown): Record<string, unknown> | null {
 	return null;
 }
 
-function resolveRelativeTarget(
+export function resolveDeckTargetPath(
 	folderPath: string,
 	rawTarget: string | undefined
 ): string | undefined {
 	if (!rawTarget) return undefined;
-	const trimmed = rawTarget.trim().replace(/^\/+/, "");
+	const rawTrimmed = rawTarget.trim();
+	if (!rawTrimmed) return undefined;
+	if (rawTrimmed === "/") return "/";
+	const trimmed = rawTrimmed.replace(/^\/+/, "");
 	if (!trimmed) return undefined;
 	// A `_deck.md` can arrive from sync, a shared vault, or an AI agent: never let it point outside the vault
 	if (trimmed.split(/[\\/]/).includes("..")) return undefined;
 	if (trimmed.startsWith("./")) {
-		const sub = trimmed.slice(2);
-		return folderPath ? `${folderPath}/${sub}` : sub;
+		const sub = trimmed.slice(2).replace(/^\/+|\/+$/g, "");
+		if (!sub) return undefined;
+		const cleanFolder = folderPath.trim().replace(/^\/+|\/+$/g, "");
+		return cleanFolder ? `${cleanFolder}/${sub}` : sub;
 	}
-	return trimmed;
+	return trimmed.replace(/\/+$/g, "");
+}
+
+export function slugifyVerdict(label: string, fallback = "done"): string {
+	const slug = label
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	return slug || fallback;
+}
+
+export function normalizeSinkHeading(rawHeading: string): string {
+	const trimmed = rawHeading.trim().replace(/[\r\n]+/g, " ");
+	if (!trimmed) return "## Saved items";
+	if (/^#{1,6}[ \t]+/.test(trimmed)) return trimmed;
+	const withoutHashes = trimmed.replace(/^#+\s*/, "");
+	return withoutHashes ? `## ${withoutHashes}` : "## Saved items";
+}
+
+function normalizePathSpec(raw: string | undefined): string | undefined {
+	if (!raw) return undefined;
+	const trimmed = raw.trim();
+	if (!trimmed) return undefined;
+	if (trimmed === "/") return "/";
+	if (trimmed.startsWith("./")) {
+		const sub = trimmed.slice(2).replace(/^\/+|\/+$/g, "");
+		return sub ? `./${sub}` : undefined;
+	}
+	return trimmed.replace(/^\/+|\/+$/g, "") || undefined;
 }
 
 function mergeDirection(
@@ -82,14 +121,24 @@ function mergeDirection(
 	const action =
 		rawAction && VALID_ACTIONS.has(rawAction) ? rawAction : base.action;
 
-	const targetFolder = resolveRelativeTarget(
+	const rawTargetFolder = asString(read("target_folder", "targetFolder"));
+	const targetFolder = resolveDeckTargetPath(
 		folderPath,
-		asString(read("target_folder", "targetFolder")) ?? base.targetFolder
+		rawTargetFolder ?? base.targetFolder
 	);
-	const targetNote = resolveRelativeTarget(
+	const targetFolderSpec = targetFolder
+		? normalizePathSpec(rawTargetFolder) ?? base.targetFolderSpec
+		: undefined;
+
+	const rawTargetNote = asString(read("target_note", "targetNote"));
+	const targetNote = resolveDeckTargetPath(
 		folderPath,
-		asString(read("target_note", "targetNote")) ?? base.targetNote
+		rawTargetNote ?? base.targetNote
 	);
+	const targetNoteSpec = targetNote
+		? normalizePathSpec(rawTargetNote) ?? base.targetNoteSpec
+		: undefined;
+
 	const targetHeading =
 		asString(read("target_heading", "targetHeading")) ?? base.targetHeading;
 
@@ -99,7 +148,9 @@ function mergeDirection(
 		color,
 		action,
 		...(targetFolder ? { targetFolder } : {}),
+		...(targetFolderSpec ? { targetFolderSpec } : {}),
 		...(targetNote ? { targetNote } : {}),
+		...(targetNoteSpec ? { targetNoteSpec } : {}),
 		...(targetHeading ? { targetHeading } : {}),
 	};
 }
@@ -137,9 +188,9 @@ export function parseDeckConfigFromFrontmatter(
 	const folderLabel =
 		cleanedFolder.split("/").pop() || "Vault root";
 	const name = asString(read("name", "title")) || folderLabel;
-	const id = `deck-file:${cleanedFolder || "__root__"}`;
+	const id = deckFileId(cleanedFolder);
 
-	const base = createDeckFromPreset(preset, cleanedFolder || "/", name, id);
+	const base = createDeckFromPreset(preset, cleanedFolder, name, id);
 
 	const mode: DeckMode =
 		rawMode === "cards" || rawMode === "notes" ? rawMode : base.mode;
@@ -200,7 +251,10 @@ function yamlQuote(value: string): string {
  * so renaming the deck folder never breaks `_deck.md`.
  */
 export function toPortableDeckPath(folderPath: string, targetPath: string): string {
-	const cleanTarget = targetPath.trim().replace(/^\/+|\/+$/g, "");
+	const trimmed = targetPath.trim();
+	if (!trimmed) return "";
+	if (trimmed === "/") return "/";
+	const cleanTarget = trimmed.replace(/^\/+|\/+$/g, "");
 	if (!cleanTarget) return "";
 	if (cleanTarget.startsWith("./")) return cleanTarget;
 
@@ -209,6 +263,144 @@ export function toPortableDeckPath(folderPath: string, targetPath: string): stri
 		return `./${cleanTarget.slice(cleanFolder.length + 1)}`;
 	}
 	return cleanTarget;
+}
+
+function serializedFolderTarget(cfg: DirectionConfig, folderPath: string): string {
+	const spec = normalizePathSpec(cfg.targetFolderSpec);
+	if (spec) return spec;
+	return cfg.targetFolder ? toPortableDeckPath(folderPath, cfg.targetFolder) : "";
+}
+
+function serializedNoteTarget(cfg: DirectionConfig, folderPath: string): string {
+	const spec = normalizePathSpec(cfg.targetNoteSpec);
+	if (spec) return spec;
+	return cfg.targetNote ? toPortableDeckPath(folderPath, cfg.targetNote) : "";
+}
+
+function buildDirectionFrontmatterObject(
+	cfg: DirectionConfig,
+	folderPath: string
+): Record<string, string> {
+	const obj: Record<string, string> = {
+		label: cfg.label,
+		verdict: cfg.verdict,
+		color: cfg.color,
+		action: cfg.action,
+	};
+	if (cfg.action === "move" && cfg.targetFolder) {
+		const target = serializedFolderTarget(cfg, folderPath);
+		if (target) obj.target_folder = target;
+	}
+	if (cfg.action === "append-note") {
+		if (cfg.targetNote) {
+			const target = serializedNoteTarget(cfg, folderPath);
+			if (target) obj.target_note = target;
+		}
+		if (cfg.targetHeading) {
+			obj.target_heading = cfg.targetHeading;
+		}
+	}
+	return obj;
+}
+
+const PLUGIN_OWNED_FRONTMATTER_KEYS = new Set([
+	"swipe-triage",
+	"swipe_triage",
+	"name",
+	"mode",
+	"preset",
+	"heading_level",
+	"headinglevel",
+	"verdict_field",
+	"verdictfield",
+	"pending_value",
+	"pendingvalue",
+	"reviewed_status",
+	"reviewedstatus",
+	"default_sort",
+	"defaultsort",
+	"file_pattern",
+	"filepattern",
+	"exclude_pattern",
+	"excludepattern",
+	"directions",
+	"left",
+	"down",
+	"right",
+	"up",
+]);
+
+/**
+ * Patches ONLY Swipe Triage's own properties in an existing `_deck.md` frontmatter object,
+ * leaving unrelated user properties and the note's Markdown body untouched.
+ */
+export function applyDeckConfigToFrontmatter(
+	fm: Record<string, unknown>,
+	deck: DeckConfig
+): void {
+	for (const key of Object.keys(fm)) {
+		if (PLUGIN_OWNED_FRONTMATTER_KEYS.has(key.toLowerCase())) {
+			delete fm[key];
+		}
+	}
+	fm["swipe-triage"] = true;
+	fm.name = deck.name;
+	fm.mode = deck.mode;
+	fm.verdict_field = deck.verdictField;
+	fm.pending_value = deck.pendingValue;
+	fm.reviewed_status = deck.reviewedStatus;
+	fm.default_sort = deck.defaultSort;
+	if (deck.mode === "cards") {
+		fm.heading_level = deck.headingLevel;
+	}
+	fm.file_pattern = deck.filePattern;
+	fm.exclude_pattern = deck.excludePattern;
+	fm.directions = {
+		left: buildDirectionFrontmatterObject(deck.directions.left, deck.folderPath),
+		down: buildDirectionFrontmatterObject(deck.directions.down, deck.folderPath),
+		right: buildDirectionFrontmatterObject(deck.directions.right, deck.folderPath),
+		up: buildDirectionFrontmatterObject(deck.directions.up, deck.folderPath),
+	};
+}
+
+/**
+ * Stable semantic fingerprint for comparing a saved deck against re-indexed frontmatter.
+ */
+export function deckConfigSemanticSignature(deck: DeckConfig): string {
+	const dirSig = (dir: SwipeDirection) => {
+		const cfg = deck.directions[dir];
+		return {
+			label: cfg.label,
+			verdict: cfg.verdict,
+			color: cfg.color,
+			action: cfg.action,
+			targetFolder: cfg.action === "move" ? cfg.targetFolder ?? "" : "",
+			targetFolderSpec:
+				cfg.action === "move" ? serializedFolderTarget(cfg, deck.folderPath) : "",
+			targetNote: cfg.action === "append-note" ? cfg.targetNote ?? "" : "",
+			targetNoteSpec:
+				cfg.action === "append-note" ? serializedNoteTarget(cfg, deck.folderPath) : "",
+			targetHeading: cfg.action === "append-note" ? cfg.targetHeading ?? "" : "",
+		};
+	};
+	return JSON.stringify({
+		folderPath: deck.folderPath.trim().replace(/^\/+|\/+$/g, ""),
+		name: deck.name,
+		mode: deck.mode,
+		filePattern: deck.filePattern,
+		excludePattern: deck.excludePattern,
+		headingLevel: deck.mode === "cards" ? deck.headingLevel : 2,
+		verdictField: deck.verdictField,
+		pendingValue: deck.pendingValue,
+		reviewedStatus: deck.reviewedStatus,
+		defaultSort: deck.defaultSort,
+		directions: {
+			left: dirSig("left"),
+			down: dirSig("down"),
+			right: dirSig("right"),
+			up: dirSig("up"),
+		},
+	});
 }
 
 function renderDirectionYaml(
@@ -226,7 +418,7 @@ function renderDirectionYaml(
 	if (cfg.action === "move" && cfg.targetFolder) {
 		lines.push(
 			`    target_folder: ${yamlQuote(
-				toPortableDeckPath(folderPath, cfg.targetFolder)
+				serializedFolderTarget(cfg, folderPath)
 			)}`
 		);
 	}
@@ -234,7 +426,7 @@ function renderDirectionYaml(
 		if (cfg.targetNote) {
 			lines.push(
 				`    target_note: ${yamlQuote(
-					toPortableDeckPath(folderPath, cfg.targetNote)
+					serializedNoteTarget(cfg, folderPath)
 				)}`
 			);
 		}
@@ -264,12 +456,8 @@ export function generateDeckFileMarkdown(deck: DeckConfig): string {
 	if (deck.mode === "cards") {
 		frontmatterLines.push(`heading_level: ${deck.headingLevel}`);
 	}
-	if (deck.filePattern) {
-		frontmatterLines.push(`file_pattern: ${yamlQuote(deck.filePattern)}`);
-	}
-	if (deck.excludePattern) {
-		frontmatterLines.push(`exclude_pattern: ${yamlQuote(deck.excludePattern)}`);
-	}
+	frontmatterLines.push(`file_pattern: ${yamlQuote(deck.filePattern)}`);
+	frontmatterLines.push(`exclude_pattern: ${yamlQuote(deck.excludePattern)}`);
 
 	frontmatterLines.push("directions:");
 	frontmatterLines.push(
@@ -283,7 +471,7 @@ export function generateDeckFileMarkdown(deck: DeckConfig): string {
 	const bodyLines = [
 		`# ${deck.name}`,
 		"",
-		"This folder is configured as a **Swipe Triage** deck. Edit the YAML properties above to customize swipe actions, labels, or folders — no plugin code required.",
+		"This folder is configured as a **Swipe Triage** deck. Use **Edit this deck** in Swipe Triage (or edit the YAML properties above directly) to change swipe names, actions, or destination folders.",
 		"",
 		"## Swipe actions",
 		"",

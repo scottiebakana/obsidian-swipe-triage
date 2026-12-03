@@ -46,34 +46,67 @@ export class TFile extends TAbstractFile {
 	}
 }
 
+function parseYamlScalar(raw: string): unknown {
+	const trimmed = raw.trim();
+	if (
+		(trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+		(trimmed.startsWith("'") && trimmed.endsWith("'"))
+	) {
+		if (trimmed.startsWith('"')) {
+			try {
+				return JSON.parse(trimmed);
+			} catch {
+				return trimmed.slice(1, -1);
+			}
+		}
+		return trimmed.slice(1, -1);
+	}
+	const unCommented = trimmed.replace(/\s+#.*$/, "").trim();
+	if (
+		(unCommented.startsWith('"') && unCommented.endsWith('"')) ||
+		(unCommented.startsWith("'") && unCommented.endsWith("'"))
+	) {
+		return unCommented.slice(1, -1);
+	}
+	if (unCommented === "true") return true;
+	if (unCommented === "false") return false;
+	if (unCommented === "null" || unCommented === "~") return null;
+	if (/^-?\d+(?:\.\d+)?$/.test(unCommented)) return Number(unCommented);
+	return unCommented;
+}
+
 function parseSimpleYamlFrontmatter(
 	content: string
 ): Record<string, unknown> | undefined {
 	const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
 	if (!match) return undefined;
 
-	const fm: Record<string, unknown> = {};
+	const root: Record<string, unknown> = {};
+	const stack: { indent: number; obj: Record<string, unknown> }[] = [
+		{ indent: -1, obj: root },
+	];
 	const lines = match[1].split(/\r?\n/);
 	for (const line of lines) {
-		const kv = /^(["']?)([A-Za-z0-9_-]+)\1:\s*(.*)$/.exec(line);
+		if (!line.trim() || /^\s*#/.test(line)) continue;
+		const kv = /^([ \t]*)(["']?)([A-Za-z0-9_-]+)\2:[ \t]*(.*)$/.exec(line);
 		if (!kv) continue;
-		const key = kv[2];
-		let val: unknown = kv[3].replace(/\s+#.*$/, "").trim();
-		if (val === "true") val = true;
-		else if (val === "false") val = false;
-		else if (val === "null" || val === "~") val = null;
-		else if (
-			typeof val === "string" &&
-			((val.startsWith('"') && val.endsWith('"')) ||
-				(val.startsWith("'") && val.endsWith("'")))
-		) {
-			val = val.slice(1, -1);
-		} else if (typeof val === "string" && /^-?\d+(?:\.\d+)?$/.test(val)) {
-			val = Number(val);
+		const indent = kv[1].length;
+		const key = kv[3];
+		const rest = kv[4].trim();
+
+		while (stack.length > 1 && stack[stack.length - 1].indent >= indent) {
+			stack.pop();
 		}
-		fm[key] = val;
+		const target = stack[stack.length - 1].obj;
+		if (rest === "") {
+			const child: Record<string, unknown> = {};
+			target[key] = child;
+			stack.push({ indent, obj: child });
+		} else {
+			target[key] = parseYamlScalar(rest);
+		}
 	}
-	return fm;
+	return root;
 }
 
 export function parseYaml(yaml: string): unknown {
@@ -84,6 +117,7 @@ export function parseYaml(yaml: string): unknown {
 export class Component {}
 export class ItemView {}
 export class Modal {}
+export class FuzzySuggestModal {}
 export class Plugin {}
 export class PluginSettingTab {}
 export class Scope {
@@ -102,28 +136,48 @@ export function requireApiVersion() { return false; }
 export class Notice {}
 export const Platform = { isMacOS: true };
 
+function serializeYamlEntries(
+	obj: Record<string, unknown>,
+	indent = ""
+): string[] {
+	const lines: string[] = [];
+	for (const [k, v] of Object.entries(obj)) {
+		if (v === undefined) continue;
+		if (v && typeof v === "object" && !Array.isArray(v)) {
+			lines.push(`${indent}${k}:`);
+			lines.push(...serializeYamlEntries(v as Record<string, unknown>, `${indent}  `));
+		} else if (typeof v === "string") {
+			const needsQuotes =
+				v === "" ||
+				/^[\s/./]|[:#"'\\]|\s$/.test(v) ||
+				v === "true" ||
+				v === "false" ||
+				v === "null";
+			lines.push(`${indent}${k}: ${needsQuotes ? JSON.stringify(v) : v}`);
+		} else {
+			lines.push(`${indent}${k}: ${String(v)}`);
+		}
+	}
+	return lines;
+}
+
 function applyFrontmatterObject(
 	content: string,
 	fm: Record<string, unknown>
 ): string {
 	const match = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/.exec(content);
 	const body = match ? content.slice(match[0].length) : content;
-	const entries = Object.entries(fm).filter(([, v]) => v !== undefined);
-	if (entries.length === 0) {
+	const yamlLines = serializeYamlEntries(fm);
+	if (yamlLines.length === 0) {
 		return body;
 	}
-	const yamlLines = entries.map(([k, v]) => {
-		if (typeof v === "string") {
-			return `${k}: ${v}`;
-		}
-		return `${k}: ${String(v)}`;
-	});
 	return `---\n${yamlLines.join("\n")}\n---\n${body}`;
 }
 
 export class FakeApp {
 	private files = new Map<string, { file: TFile; content: string }>();
 	private folders = new Map<string, TFolder>();
+	private clock = Date.now();
 	trashedPaths: string[] = [];
 	failRename = false;
 	failProcessForPath: string | null = null;
@@ -131,6 +185,11 @@ export class FakeApp {
 
 	constructor() {
 		this.folders.set("/", new TFolder("/"));
+	}
+
+	private nextTick(): number {
+		this.clock += 10;
+		return this.clock;
 	}
 
 	private ensureParentFolder(folderPath: string): TFolder {
@@ -159,10 +218,12 @@ export class FakeApp {
 		const existing = this.files.get(norm);
 		if (existing) {
 			existing.content = content;
+			existing.file.stat.mtime = this.nextTick();
 			return existing.file;
 		}
 
 		const file = new TFile(norm, content.length);
+		file.stat.mtime = this.nextTick();
 		file.parent = parent;
 		parent.children.push(file);
 		this.files.set(norm, { file, content });
@@ -214,6 +275,7 @@ export class FakeApp {
 			if (!entry) throw new Error(`File not found: ${file.path}`);
 			const next = fn(entry.content);
 			entry.content = next;
+			entry.file.stat.mtime = this.nextTick();
 			return next;
 		},
 		read: async (file: TFile): Promise<string> => this.vault.cachedRead(file),
@@ -221,6 +283,7 @@ export class FakeApp {
 			const entry = this.files.get(file.path);
 			if (!entry) throw new Error(`File not found: ${file.path}`);
 			entry.content = data;
+			entry.file.stat.mtime = this.nextTick();
 		},
 		create: async (filePath: string, data: string): Promise<TFile> => {
 			const norm = normalizePath(filePath);
@@ -255,6 +318,7 @@ export class FakeApp {
 			const fm = parseSimpleYamlFrontmatter(entry.content) ?? {};
 			fn(fm);
 			entry.content = applyFrontmatterObject(entry.content, fm);
+			entry.file.stat.mtime = this.nextTick();
 		},
 		renameFile: async (file: TFile, newPath: string): Promise<void> => {
 			if (this.failRename) {
