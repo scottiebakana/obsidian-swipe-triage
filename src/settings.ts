@@ -133,7 +133,6 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 		const path =
 			deck.deckFilePath ??
 			this.plugin.vaultService.getExistingDeckFile(deck.folderPath)?.path;
-		const isExplicit = this.plugin.settings.decks.some((item) => item.id === deck.id);
 		const mode =
 			deck.mode === "cards"
 				? `Digest cards (H${deck.headingLevel})`
@@ -148,6 +147,7 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 			name: deck.name,
 			desc: `${location} · ${mode} · ${sort}`,
 			render: (s) => {
+				s.settingEl.addClass("st-deck-setting");
 				const errors = validateDeckPatterns(deck);
 				if (errors.length > 0) {
 					s.descEl.createDiv({
@@ -201,28 +201,12 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 					})
 				);
 
-				if (
-					isExplicit &&
-					(deck.source !== "deck-file" ||
-						!this.plugin.settings.autoDiscoverDeckFiles)
-				) {
-					s.addButton((btn) => {
-						btn.setButtonText("Remove").buttonEl.addClass("mod-warning");
-						btn.onClick(() => {
-							const settings = this.plugin.settings;
-							settings.decks = settings.decks.filter(
-								(item) => item.id !== deck.id
-							);
-							if (settings.activeDeckId === deck.id) {
-								settings.activeDeckId =
-									this.plugin.vaultService.getAllDecks(settings)[0]?.id ?? "";
-							}
-							void this.saveAndRefresh().catch(() => {
-								new Notice("Could not save Swipe Triage settings.");
-							});
-						});
-					});
-				}
+				s.addButton((btn) => {
+					btn.setButtonText("Remove deck")
+						.onClick(() => this.plugin.openRemoveDeckModal(deck, () => this.rerender()));
+					btn.buttonEl.addClass("mod-warning");
+					btn.buttonEl.setAttribute("aria-label", `Remove deck ${deck.name} (${location})`);
+				});
 			},
 		};
 	}

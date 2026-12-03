@@ -2,6 +2,7 @@ import { type Modal, Notice, Plugin, TFolder, WorkspaceLeaf, normalizePath } fro
 import {
 	AiPromptModal,
 	DeckSetupModal,
+	RemoveDeckModal,
 	TrashEmptyFilesModal,
 } from "./modals";
 import { createDefaultSettings } from "./presets";
@@ -184,6 +185,37 @@ export default class SwipeTriagePlugin extends Plugin {
 				this.refreshOpenViews();
 			},
 		}));
+	}
+
+	openRemoveDeckModal(deck: DeckConfig, onRemoved?: () => void): void {
+		this.openModal(new RemoveDeckModal(this.app, deck, async () => {
+			await this.removeDeck(deck);
+			this.refreshOpenViews();
+			onRemoved?.();
+		}));
+	}
+
+	async removeDeck(deck: DeckConfig): Promise<void> {
+		if (await this.vaultService.disableDeckFile(deck)) return;
+
+		const settings = this.settings;
+		const previousDecks = settings.decks;
+		const remainingDecks = previousDecks.filter((item) => item.id !== deck.id);
+		if (remainingDecks.length === previousDecks.length) return;
+
+		const previousActiveId = settings.activeDeckId;
+		settings.decks = remainingDecks;
+		if (previousActiveId === deck.id) {
+			settings.activeDeckId = this.resolveActiveDeck()?.id ?? "";
+		}
+		const nextActiveId = settings.activeDeckId;
+		try {
+			await this.saveSettings();
+		} catch (err) {
+			if (settings.decks === remainingDecks) settings.decks = previousDecks;
+			if (settings.activeDeckId === nextActiveId) settings.activeDeckId = previousActiveId;
+			throw err;
+		}
 	}
 
 	async loadSettings(): Promise<void> {

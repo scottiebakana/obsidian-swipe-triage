@@ -13,6 +13,10 @@ import type {
 
 export const DECK_CONFIG_FILENAME = "_deck.md";
 
+export function isDeckDisabled(fm: Record<string, unknown> | undefined | null): boolean {
+	return getFrontmatterValue(fm, ["swipe-triage", "swipe_triage"]) === false;
+}
+
 export function deckFileId(folderPath: string): string {
 	// Keep the root's existing ID and distinguish a real folder with that name.
 	return `deck-file:${folderPath === "__root__" ? "/__root__" : folderPath || "__root__"}`;
@@ -164,7 +168,7 @@ export function parseDeckConfigFromFrontmatter(
 	folderPath: string,
 	deckFilePath: string
 ): DeckConfig | null {
-	if (!fm) return null;
+	if (!fm || isDeckDisabled(fm)) return null;
 	const read = (...keys: string[]) => getFrontmatterValue(fm, keys);
 
 	const optIn =

@@ -1140,6 +1140,20 @@
 	margin: 8px 0 0;
 }
 
+.st-deck-setting .setting-item-info {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.st-deck-setting .setting-item-control,
+.st-remove-deck-modal .st-modal-actions {
+	flex-wrap: wrap;
+}
+
+.st-remove-deck-modal p {
+	overflow-wrap: anywhere;
+}
+
 .st-settings-error {
 	margin: 8px 0 0;
 	padding: 6px 10px;
@@ -1662,6 +1676,16 @@
 }
 
 @media (max-width: 560px) {
+	.st-deck-setting {
+		flex-direction: column;
+		align-items: stretch;
+	}
+
+	.st-deck-setting .setting-item-control {
+		justify-content: flex-start;
+		margin-top: var(--size-4-2);
+	}
+
 	.st-template-pills {
 		grid-template-columns: 1fr;
 	}
@@ -1713,6 +1737,11 @@
 /* ── Touch / Coarse Pointer Ergonomics ───────────────────────────────────── */
 
 @media (pointer: coarse) {
+	.st-deck-setting .setting-item-control button,
+	.st-remove-deck-modal .st-modal-actions button {
+		min-height: 44px;
+	}
+
 	.st-shell button.st-icon-btn {
 		min-width: 44px;
 		height: 44px;

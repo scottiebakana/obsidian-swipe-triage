@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { WorkspaceLeaf } from "obsidian";
+import type { App, WorkspaceLeaf } from "obsidian";
 import SwipeTriagePlugin from "../src/main";
 import { parseDigestFile } from "../src/parser";
 import { createDeckFromPreset } from "../src/presets";
 import type { SwipeUndoEntry } from "../src/types";
-import type { DeckScanResult, SwipeTriageVaultService } from "../src/vaultService";
+import { SwipeTriageVaultService, type DeckScanResult } from "../src/vaultService";
 import { SwipeTriageView } from "../src/view";
+import { FakeApp } from "./obsidian-mock";
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -67,6 +68,29 @@ test("fresh installs start with no phantom decks and saved deck lists persist wi
 	assert.deepEqual(plugin.settings.decks, []);
 	assert.equal(plugin.settings.activeDeckId, "");
 	assert.equal(plugin.settings.autoDiscoverDeckFiles, true);
+});
+
+test("removing an old settings-only deck can be retried after a save failure", async () => {
+	const plugin = new SwipeTriagePlugin();
+	const fake = new FakeApp();
+	plugin.vaultService = new SwipeTriageVaultService(fake as unknown as App);
+	const extra = createDeckFromPreset("inbox", "Extra");
+	const keep = createDeckFromPreset("inbox", "Main");
+	plugin.settings.decks = [extra, keep];
+	plugin.settings.activeDeckId = extra.id;
+	fake.seedFile("Extra/_deck.md", "An ordinary note that happens to match the config filename.");
+	plugin.saveData = async () => { throw new Error("Settings save failed."); };
+
+	await assert.rejects(plugin.removeDeck(extra), /Settings save failed/);
+	assert.deepEqual(plugin.settings.decks, [extra, keep]);
+	assert.equal(plugin.settings.activeDeckId, extra.id);
+
+	plugin.saveData = async () => {};
+	await plugin.removeDeck(extra);
+	assert.deepEqual(plugin.settings.decks, [keep]);
+	assert.equal(plugin.settings.activeDeckId, keep.id);
+	assert.equal(fake.readRaw("Extra/_deck.md"),
+		"An ordinary note that happens to match the config filename.");
 });
 
 test("an older scan cannot replace a newer refresh or clear its loading state", async () => {

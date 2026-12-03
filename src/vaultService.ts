@@ -5,6 +5,7 @@ import {
 	deckConfigSemanticSignature,
 	generateDeckFileMarkdown,
 	generateSampleFiles,
+	isDeckDisabled,
 	normalizeSinkHeading,
 	parseDeckConfigFromFrontmatter,
 	deckFileId,
@@ -64,6 +65,8 @@ export interface SaveDeckOptions {
 	/** Optional callback for non-fatal warnings (e.g., an optional sample card could not be written). */
 	onWarning?: (message: string) => void;
 }
+
+type DeckFileState = DeckConfig | "disabled" | null;
 
 function isDeckConfigNotePath(path: string): boolean {
 	const leaf = path.split("/").pop() || "";
@@ -183,7 +186,12 @@ export class SwipeTriageVaultService {
 	private undoFiles = new WeakMap<SwipeUndoEntry, TFile>();
 	private freshDeckFiles = new WeakMap<
 		TFile,
-		{ deck: DeckConfig; signature: string; writtenMtime: number }
+		{
+			state: NonNullable<DeckFileState>;
+			path: string;
+			signature: string;
+			writtenMtime: number;
+		}
 	>();
 	private writeQueue: Promise<unknown> = Promise.resolve();
 
@@ -191,25 +199,28 @@ export class SwipeTriageVaultService {
 		this.app = app;
 	}
 
-	private readDeckFromFile(file: TFile, folderPath: string): DeckConfig | null {
-		const cache = this.app.metadataCache.getFileCache(file);
-		const parsed = cache
-			? parseDeckConfigFromFrontmatter(cache.frontmatter, folderPath, file.path)
-			: null;
+	private readDeckFromFile(file: TFile, folderPath: string): DeckFileState {
+		const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+		const parsed = isDeckDisabled(fm)
+			? "disabled"
+			: parseDeckConfigFromFrontmatter(fm, folderPath, file.path);
 		const fresh = this.freshDeckFiles.get(file);
 		if (fresh) {
 			if (
-				fresh.deck.deckFilePath !== file.path ||
+				fresh.path !== file.path ||
 				file.stat.mtime !== fresh.writtenMtime
 			) {
 				this.freshDeckFiles.delete(file);
 				return parsed;
 			}
-			if (parsed && deckConfigSemanticSignature(parsed) === fresh.signature) {
+			const signature = parsed && (
+				parsed === "disabled" ? parsed : deckConfigSemanticSignature(parsed)
+			);
+			if (signature === fresh.signature) {
 				this.freshDeckFiles.delete(file);
 				return parsed;
 			}
-			return fresh.deck;
+			return fresh.state;
 		}
 		return parsed;
 	}
@@ -283,19 +294,17 @@ export class SwipeTriageVaultService {
 	/**
 	 * Returns all available decks, merging configured decks from settings with
 	 * any auto-discovered `_deck.md` files in the vault.
-	 * When a folder contains `_deck.md`, that file takes precedence for that folder.
+	 * An explicitly disabled `_deck.md` also suppresses any saved registration for its folder.
 	 */
 	getAllDecks(settings: SwipeTriageSettings): DeckConfig[] {
-		const discoveredByFolder = new Map<string, DeckConfig>();
+		const discoveredByFolder = new Map<string, NonNullable<DeckFileState>>();
 
 		if (settings.autoDiscoverDeckFiles) {
 			for (const file of this.app.vault.getMarkdownFiles()) {
 				if (file.name !== DECK_CONFIG_FILENAME) continue;
 				const folderPath = file.parent?.isRoot() ? "" : file.parent?.path ?? "";
 				const parsed = this.readDeckFromFile(file, folderPath);
-				if (parsed) {
-					discoveredByFolder.set(normalizePath(parsed.folderPath), parsed);
-				}
+				if (parsed) discoveredByFolder.set(normalizePath(folderPath), parsed);
 			}
 		}
 
@@ -304,19 +313,16 @@ export class SwipeTriageVaultService {
 
 		for (const deck of settings.decks) {
 			const normFolder = normalizePath(deck.folderPath.trim());
-			const discovered = discoveredByFolder.get(normFolder) ??
-				(deck.source === "deck-file" ? this.getExistingDeckConfig(normFolder) : null);
-			if (discovered) {
-				result.push({ ...discovered, id: deck.id });
-				seenFolders.add(normFolder);
-			} else {
-				result.push({ ...deck, source: "settings" });
-				seenFolders.add(normFolder);
-			}
+			const discovered = discoveredByFolder.get(normFolder);
+			const fileState = discovered ?? this.getDeckFileState(normFolder);
+			if (fileState === "disabled") continue;
+			const useFile = fileState && (discovered || deck.source === "deck-file");
+			result.push(useFile ? { ...fileState, id: deck.id } : { ...deck, source: "settings" });
+			seenFolders.add(normFolder);
 		}
 
 		for (const [normFolder, deck] of discoveredByFolder.entries()) {
-			if (!seenFolders.has(normFolder)) {
+			if (deck !== "disabled" && !seenFolders.has(normFolder)) {
 				result.push(deck);
 			}
 		}
@@ -341,10 +347,57 @@ export class SwipeTriageVaultService {
 	 * Reads and parses an existing `_deck.md` inside `folderPath` if valid.
 	 */
 	getExistingDeckConfig(folderPath: string): DeckConfig | null {
+		const state = this.getDeckFileState(folderPath);
+		return state === "disabled" ? null : state;
+	}
+
+	private getDeckFileState(folderPath: string): DeckFileState {
 		const deckFile = this.getExistingDeckFile(folderPath);
 		if (!deckFile) return null;
 		const cleaned = folderPath.trim().replace(/^\/+|\/+$/g, "");
 		return this.readDeckFromFile(deckFile, cleaned);
+	}
+
+	/** Disables an existing deck file while retaining its configuration and note body. */
+	disableDeckFile(deck: DeckConfig): Promise<boolean> {
+		const file = this.getExistingDeckFile(deck.folderPath);
+		if (!file) return Promise.resolve(false);
+		const path = file.path;
+
+		return this.enqueueWrite(async () => {
+			const assertSameFile = () => {
+				if (file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file) {
+					throw new Error("_deck.md moved or was replaced. Reopen the deck list and try again.");
+				}
+			};
+			assertSameFile();
+			const fm = readFrontmatter(await this.app.vault.read(file));
+			assertSameFile();
+			if (!isDeckDisabled(fm)) {
+				if (!parseDeckConfigFromFrontmatter(fm, deck.folderPath, path)) return false;
+				await this.app.fileManager.processFrontMatter(file, (properties: Record<string, unknown>) => {
+					assertSameFile();
+					if (!isDeckDisabled(properties) &&
+						!parseDeckConfigFromFrontmatter(properties, deck.folderPath, path)) {
+						throw new Error("_deck.md changed. Reopen the deck list and try again.");
+					}
+					properties["swipe-triage"] = false;
+					// Older discovery code treated this property as a separate opt-in.
+					for (const key of Object.keys(properties)) {
+						if (key.toLowerCase() === "type" && properties[key] === "swipe-triage-deck") {
+							delete properties[key];
+						}
+					}
+				});
+			}
+			this.freshDeckFiles.set(file, {
+				state: "disabled",
+				path,
+				signature: "disabled",
+				writtenMtime: file.stat.mtime,
+			});
+			return true;
+		});
 	}
 
 	private getExcludedSinkPaths(deck: DeckConfig): Set<string> {
@@ -959,7 +1012,8 @@ export class SwipeTriageVaultService {
 			deckFilePath: file.path,
 		};
 		this.freshDeckFiles.set(file, {
-			deck: savedDeck,
+			state: savedDeck,
+			path: file.path,
 			signature: deckConfigSemanticSignature(savedDeck),
 			writtenMtime: file.stat.mtime,
 		});

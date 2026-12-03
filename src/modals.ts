@@ -1638,6 +1638,65 @@ export class KeyboardShortcutsModal extends Modal {
 	}
 }
 
+export class RemoveDeckModal extends Modal {
+	constructor(
+		app: App,
+		private deck: DeckConfig,
+		private onRemove: () => Promise<void>
+	) {
+		super(app);
+	}
+
+	onOpen(): void {
+		this.setTitle("Remove deck?");
+		const { contentEl } = this;
+		contentEl.addClass("st-modal", "st-remove-deck-modal");
+		contentEl.createEl("p", {
+			text: `Remove “${this.deck.name}” (${this.deck.folderPath || "/"}) from Swipe Triage? Your folder and notes will stay in the vault.`,
+		});
+		const errorEl = contentEl.createDiv({ attr: { role: "alert" } });
+		const actions = contentEl.createDiv({ cls: "st-modal-actions" });
+		const cancelBtn = actions.createEl("button", { text: "Cancel" });
+		cancelBtn.addEventListener("click", () => this.close());
+		const removeBtn = actions.createEl("button", {
+			text: "Remove deck",
+			cls: "mod-warning",
+		});
+		removeBtn.addEventListener("click", () => {
+			void this.confirmRemoval(cancelBtn, removeBtn, errorEl);
+		});
+	}
+
+	private async confirmRemoval(
+		cancelBtn: HTMLButtonElement,
+		removeBtn: HTMLButtonElement,
+		errorEl: HTMLElement
+	): Promise<void> {
+		errorEl.empty();
+		errorEl.removeClass("st-settings-error");
+		cancelBtn.disabled = true;
+		removeBtn.disabled = true;
+		removeBtn.setText("Removing...");
+		try {
+			await this.onRemove();
+			this.close();
+			new Notice(`Removed “${this.deck.name}”.`);
+		} catch (err) {
+			console.error("Swipe Triage: failed to remove deck", err);
+			errorEl.addClass("st-settings-error");
+			errorEl.setText("Could not remove the deck. Try again.");
+			cancelBtn.disabled = false;
+			removeBtn.disabled = false;
+			removeBtn.setText("Remove deck");
+			removeBtn.focus();
+		}
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
 export class TrashEmptyFilesModal extends Modal {
 	private files: TFile[];
 	private deck: DeckConfig;

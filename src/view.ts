@@ -1312,12 +1312,20 @@ export class SwipeTriageView extends ItemView {
 	private openMoreMenu(anchor: HTMLElement): void {
 		const menu = new Menu();
 
-		if (this.activeDeck) {
+		const deck = this.activeDeck;
+		if (deck) {
 			menu.addItem((item) =>
 				item
 					.setTitle("Edit this deck...")
 					.setIcon("sliders-horizontal")
-					.onClick(() => this.openEditDeckModal())
+					.onClick(() => this.openEditDeckModal(deck))
+			);
+			menu.addItem((item) =>
+				item
+					.setTitle("Remove this deck...")
+					.setIcon("x")
+					.setWarning(true)
+					.onClick(() => this.plugin.openRemoveDeckModal(deck))
 			);
 		}
 

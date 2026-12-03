@@ -801,6 +801,47 @@ test("editing an existing _deck.md patches only plugin properties and preserves 
 	assert.equal(service.getExistingDeckConfig("Notes")?.directions.right.color, "purple");
 });
 
+test("disabling a discovered deck keeps same-named decks and survives stale metadata and saved registrations", async () => {
+	const fake = new FakeApp();
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	const path = "Extra/_deck.md";
+	const extra = fake.seedFile(path, [
+		"---",
+		"type: swipe-triage-deck",
+		"name: Tech Scout",
+		"custom_owner: scott",
+		"---",
+		"# Handwritten notes",
+		"",
+	].join("\n"));
+	fake.seedFile("Extra/card.md", "Card contents");
+	fake.seedFile("Main/_deck.md", "---\nswipe-triage: true\nname: Tech Scout\n---\n");
+	const settings = { activeDeckId: "", autoDiscoverDeckFiles: true, decks: [] };
+	const deck = service.getAllDecks(settings).find((item) => item.folderPath === "Extra")!;
+	const registered = { ...deck, id: "saved-tech-scout" };
+	const registeredSettings = { ...settings, decks: [registered], autoDiscoverDeckFiles: false };
+	assert.equal(service.getAllDecks(registeredSettings)[0]?.id, registered.id);
+
+	const getLiveCache = fake.metadataCache.getFileCache;
+	const staleCache = getLiveCache(extra);
+	fake.metadataCache.getFileCache = (file) => file === extra ? staleCache : getLiveCache(file);
+	assert.equal(await service.disableDeckFile(deck), true);
+	assert.deepEqual(service.getAllDecks(settings).map((item) => item.folderPath), ["Main"]);
+	assert.deepEqual(service.getAllDecks(registeredSettings), []);
+	assert.equal(fake.readRaw("Extra/card.md"), "Card contents");
+	const disabledConfig = fake.readRaw(path)!;
+	assert.match(disabledConfig, /swipe-triage: false/);
+	assert.match(disabledConfig, /custom_owner: scott/);
+	assert.match(disabledConfig, /# Handwritten notes/);
+	assert.doesNotMatch(disabledConfig, /type: swipe-triage-deck/);
+
+	fake.metadataCache.getFileCache = getLiveCache;
+	const reopened = new SwipeTriageVaultService(fake as unknown as App);
+	assert.deepEqual(reopened.getAllDecks(registeredSettings), []);
+	fake.seedFile(path, disabledConfig.replace("swipe-triage: false", "swipe-triage: true"));
+	assert.equal(service.getAllDecks(registeredSettings)[0]?.id, registered.id);
+});
+
 test("delayed metadataCache update (A -> B -> C) never restores stale B over fresh C, while an external edit wins", async () => {
 	const fake = new FakeApp();
 	const service = new SwipeTriageVaultService(fake as unknown as App);

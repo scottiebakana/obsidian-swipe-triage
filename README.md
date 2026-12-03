@@ -27,6 +27,12 @@ You never have to edit `_deck.md` by hand unless you want to (and saving edits i
 - In **Settings → Swipe Triage**, tap **Edit** next to any deck.
 - Long-press (phone) or right-click (desktop) a deck folder in the file explorer and choose **Edit Swipe Triage deck**.
 
+### Removing a deck
+
+Select the deck in Swipe Triage, tap **⋯ → Remove this deck...**, and confirm the folder shown. You can also tap **Remove deck** under **Settings → Swipe Triage → Decks**.
+
+Your folder and notes stay in the vault. For a deck stored in `_deck.md`, removal turns off its `swipe-triage` property. Turn that property back on to restore the deck.
+
 ---
 
 ## What Each Swipe Can Do
