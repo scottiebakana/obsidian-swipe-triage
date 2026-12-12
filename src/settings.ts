@@ -7,7 +7,7 @@ import {
 	type SettingDefinitionItem,
 } from "obsidian";
 import type SwipeTriagePlugin from "./main";
-import { AiPromptModal, DeckSetupModal, describeShortAction } from "./modals";
+import { AiPromptModal, DeckSetupModal, describeAction } from "./modals";
 import { validateDeckPatterns } from "./parser";
 import type { DeckConfig } from "./types";
 
@@ -84,7 +84,7 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 		const general: Row[] = [
 			{
 				name: "Set up a swipe folder",
-				desc: "Pick any folder in your vault (or create a new one) and choose what each swipe does and where items go.",
+				desc: "Choose a folder and set what each swipe does. You can try sample cards in a new folder.",
 				render: (s) => {
 					s.addButton((btn) => {
 						btn
@@ -98,7 +98,7 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 			},
 			{
 				name: "Auto-discover _deck.md folders",
-				desc: "Include any folder containing a _deck.md note with swipe-triage: true in its properties.",
+				desc: "Show decks set up on other devices when their _deck.md files sync to this vault.",
 				render: (s) => {
 					s.addToggle((t) => {
 						t
@@ -172,7 +172,7 @@ export class SwipeTriageSettingTab extends PluginSettingTab {
 					chip.createSpan({ cls: "st-preset-chip-label", text: config.label });
 					chip.createSpan({
 						cls: "st-preset-chip-meta",
-						text: describeShortAction(config),
+						text: describeAction(config),
 					});
 				}
 

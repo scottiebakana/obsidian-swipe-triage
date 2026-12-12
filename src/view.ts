@@ -18,6 +18,7 @@ import type SwipeTriagePlugin from "./main";
 import {
 	AiPromptModal,
 	DeckSetupModal,
+	describeAction,
 	FolderSuggestModal,
 	KeyboardShortcutsModal,
 	TrashEmptyFilesModal,
@@ -27,7 +28,6 @@ import {
 	StaleDeckError,
 	type DeckConfig,
 	type DirectionColor,
-	type DirectionConfig,
 	type SessionStats,
 	type SortMode,
 	type SwipeDirection,
@@ -36,13 +36,6 @@ import {
 } from "./types";
 
 export const VIEW_TYPE_SWIPE_TRIAGE = "swipe-triage-view";
-
-const DIRECTION_ICON: Record<SwipeDirection, string> = {
-	left: "x",
-	down: "minus",
-	up: "check",
-	right: "star",
-};
 
 const DIRECTION_ARROW: Record<SwipeDirection, string> = {
 	left: "←",
@@ -108,17 +101,6 @@ function prefersReducedMotion(): boolean {
 	);
 }
 
-function iconForDirection(
-	dir: SwipeDirection,
-	cfg: DirectionConfig,
-	mode: DeckConfig["mode"]
-): string {
-	if (cfg.action === "trash" && mode === "notes") {
-		return "trash-2";
-	}
-	return DIRECTION_ICON[dir];
-}
-
 export class SwipeTriageView extends ItemView {
 	private plugin: SwipeTriagePlugin;
 	private decks: DeckConfig[] = [];
@@ -151,7 +133,7 @@ export class SwipeTriageView extends ItemView {
 	private sessionPillEl: HTMLElement | null = null;
 	private sortGroupEl: HTMLElement | null = null;
 	private sortGroupSignature = "";
-	private openNoteBtnEl: HTMLButtonElement | null = null;
+	private editDeckBtnEl: HTMLButtonElement | null = null;
 	private progressTrackEl: HTMLElement | null = null;
 	private progressFillEl: HTMLElement | null = null;
 	private patternBannerEl: HTMLElement | null = null;
@@ -902,6 +884,7 @@ export class SwipeTriageView extends ItemView {
 		const bar = shell.createDiv({ cls: "st-toolbar" });
 		const leftGroup = bar.createDiv({ cls: "st-toolbar-left" });
 
+		setIcon(leftGroup.createSpan({ cls: "st-deck-icon" }), "layers");
 		const select = leftGroup.createEl("select", {
 			cls: "st-deck-select dropdown st-hidden",
 			attr: { "aria-label": "Active triage deck" },
@@ -924,13 +907,13 @@ export class SwipeTriageView extends ItemView {
 			attr: { role: "group", "aria-label": "Sort items" },
 		});
 
-		const openNoteBtn = rightGroup.createEl("button", {
+		const edit = rightGroup.createEl("button", {
 			cls: "st-icon-btn",
-			attr: { "aria-label": "Open source note (O)" },
+			attr: { "aria-label": "Edit deck and swipe actions" },
 		});
-		setIcon(openNoteBtn, "file-text");
-		openNoteBtn.addEventListener("click", () => void this.openCurrentSourceNote());
-		this.openNoteBtnEl = openNoteBtn;
+		setIcon(edit, "sliders-horizontal");
+		edit.addEventListener("click", () => this.openEditDeckModal());
+		this.editDeckBtnEl = edit;
 
 		const moreBtn = rightGroup.createEl("button", {
 			cls: "st-icon-btn st-more-btn",
@@ -989,7 +972,7 @@ export class SwipeTriageView extends ItemView {
 			!this.progressPillEl ||
 			!this.sessionPillEl ||
 			!this.sortGroupEl ||
-			!this.openNoteBtnEl ||
+			!this.editDeckBtnEl ||
 			!this.progressTrackEl ||
 			!this.progressFillEl
 		) {
@@ -1064,7 +1047,7 @@ export class SwipeTriageView extends ItemView {
 			btn.toggleClass("is-active", active);
 			btn.setAttribute("aria-pressed", String(active));
 		});
-		this.openNoteBtnEl.disabled = this.queue.length === 0 || this.isLoading;
+		this.editDeckBtnEl.toggleClass("st-hidden", !this.activeDeck);
 
 		const total = triaged + pendingCount;
 		if (this.activeDeck && this.folderExists && total > 0) {
@@ -1202,31 +1185,23 @@ export class SwipeTriageView extends ItemView {
 				color?: DirectionColor;
 				icon: string;
 				label: string;
-				arrow?: string;
+				description?: string;
 				hotkey: string;
 				onClick: () => void;
 			}) => {
 				const colorClass = opts.color ? ` st-color--${opts.color}` : "";
+				const keys = opts.dir ? `${DIRECTION_ARROW[opts.dir]} / ${opts.hotkey}` : opts.hotkey;
+				const hint = [opts.label, opts.description, `(${keys})`].filter(Boolean).join(" · ");
 				const btn = this.actionBarEl!.createEl("button", {
 					cls: `st-action-btn ${opts.cls}${colorClass}`,
 					attr: {
-						"aria-label": `${opts.label} (${[opts.arrow, opts.hotkey]
-							.filter(Boolean)
-							.join(" / ")})`,
+						"aria-label": hint,
 						...(opts.dir ? { "data-dir": opts.dir } : {}),
 					},
 				});
-				const iconWrap = btn.createSpan({ cls: "st-action-icon" });
-				setIcon(iconWrap, opts.icon);
+				setIcon(btn.createSpan({ cls: "st-action-icon" }), opts.icon);
 				btn.createSpan({ cls: "st-action-label", text: opts.label });
-				const hint = btn.createSpan({ cls: "st-action-hotkey" });
-				if (opts.arrow) {
-					hint.createSpan({ cls: "st-action-arrow", text: opts.arrow });
-				}
-				hint.createSpan({
-					cls: "st-action-key",
-					text: opts.arrow ? ` / ${opts.hotkey}` : opts.hotkey,
-				});
+				btn.createSpan({ cls: "st-action-key", text: opts.hotkey });
 				btn.addEventListener("click", opts.onClick);
 				return btn;
 			};
@@ -1239,29 +1214,19 @@ export class SwipeTriageView extends ItemView {
 				onClick: () => void this.undoLastAction(),
 			});
 
-			const leftCfg = deck.directions.left;
-			makeBtn({
-				cls: "st-action-btn--dir",
-				dir: "left",
-				color: leftCfg.color,
-				icon: iconForDirection("left", leftCfg, deck.mode),
-				label: leftCfg.label,
-				arrow: DIRECTION_ARROW.left,
-				hotkey: DIRECTION_KEY.left,
-				onClick: () => void this.triggerSwipe("left"),
-			});
-
-			const downCfg = deck.directions.down;
-			makeBtn({
-				cls: "st-action-btn--dir",
-				dir: "down",
-				color: downCfg.color,
-				icon: iconForDirection("down", downCfg, deck.mode),
-				label: downCfg.label,
-				arrow: DIRECTION_ARROW.down,
-				hotkey: DIRECTION_KEY.down,
-				onClick: () => void this.triggerSwipe("down"),
-			});
+			for (const dir of ["left", "down", "up", "right"] as const) {
+				const cfg = deck.directions[dir];
+				makeBtn({
+					cls: "st-action-btn--dir",
+					dir,
+					color: cfg.color,
+					icon: cfg.action === "trash" ? "trash-2" : `arrow-${dir}`,
+					label: cfg.label,
+					description: describeAction(cfg),
+					hotkey: DIRECTION_KEY[dir],
+					onClick: () => void this.triggerSwipe(dir),
+				});
+			}
 
 			this.skipBtnEl = makeBtn({
 				cls: "st-action-btn--minor",
@@ -1271,29 +1236,6 @@ export class SwipeTriageView extends ItemView {
 				onClick: () => this.skipCurrentCard(),
 			});
 
-			const upCfg = deck.directions.up;
-			makeBtn({
-				cls: "st-action-btn--dir",
-				dir: "up",
-				color: upCfg.color,
-				icon: iconForDirection("up", upCfg, deck.mode),
-				label: upCfg.label,
-				arrow: DIRECTION_ARROW.up,
-				hotkey: DIRECTION_KEY.up,
-				onClick: () => void this.triggerSwipe("up"),
-			});
-
-			const rightCfg = deck.directions.right;
-			makeBtn({
-				cls: "st-action-btn--dir",
-				dir: "right",
-				color: rightCfg.color,
-				icon: iconForDirection("right", rightCfg, deck.mode),
-				label: rightCfg.label,
-				arrow: DIRECTION_ARROW.right,
-				hotkey: DIRECTION_KEY.right,
-				onClick: () => void this.triggerSwipe("right"),
-			});
 		}
 
 		if (this.undoBtnEl) {
@@ -1505,11 +1447,12 @@ export class SwipeTriageView extends ItemView {
 				cardEl.createDiv({
 					cls: `st-stamp st-stamp--${dir} st-color--${cfg.color}`,
 					text: cfg.label.toUpperCase(),
+					attr: { "aria-hidden": "true" },
 				});
 			}
 		}
 
-		// Top metadata bar
+		// Keep the header available for swiping even partway through a long note.
 		const metaRow = cardEl.createDiv({ cls: "st-card-meta" });
 
 		if (card.date) {
@@ -1566,9 +1509,8 @@ export class SwipeTriageView extends ItemView {
 			});
 		}
 
-		// Card body
 		const body = cardEl.createDiv({ cls: "st-card-body" });
-
+		body.tabIndex = 0;
 		body.createEl("h2", {
 			cls: "st-card-title",
 			text: card.title,
@@ -1761,38 +1703,58 @@ export class SwipeTriageView extends ItemView {
 			});
 		}
 
+		const openNote = footer.createEl("button", {
+			cls: "st-open-note",
+			attr: { "aria-label": "Open source note (O)" },
+		});
+		setIcon(openNote.createSpan(), "file-text");
+		openNote.createSpan({ text: "Open note" });
+		openNote.addEventListener("click", () => void this.openCurrentSourceNote());
+
 		return { card, deck, el: cardEl, component, scrollCleanup };
 	}
 
 	private renderSetupEmptyState(stage: HTMLElement): void {
 		const box = stage.createDiv({ cls: "st-empty-state" });
-		const iconEl = box.createDiv({ cls: "st-empty-icon" });
-
 		if (!this.activeDeck) {
-			setIcon(iconEl, "layers");
+			box.addClass("st-welcome");
+			const art = box.createDiv({ cls: "st-welcome-art", attr: { "aria-hidden": "true" } });
+			for (const side of ["left", "right", "front"]) {
+				const page = art.createDiv({ cls: `st-page st-page--${side}` });
+				if (side === "front") {
+					setIcon(page.createSpan(), "layers");
+					for (let i = 0; i < 3; i++) page.createDiv();
+				}
+			}
+			for (const [dir, color] of [["left", "red"], ["right", "green"]] as const) {
+				setIcon(art.createSpan({ cls: `st-art-arrow st-art-arrow--${dir} st-color--${color}` }), `arrow-${dir}`);
+			}
 			box.createEl("h2", {
 				cls: "st-empty-title",
-				text: "Set up your first swipe deck",
+				text: "Turn a folder into a swipe deck",
 			});
 			box.createEl("p", {
 				cls: "st-empty-subtitle",
-				text: "Pick any folder in your vault to swipe through its notes, or create a new folder to try it out. You choose what each swipe is called and where items go.",
+				text: "Review one note at a time. Swipe right to keep it, left to dismiss it, or choose your own actions.",
 			});
-
 			const actions = box.createDiv({ cls: "st-empty-actions" });
-			const pickBtn = actions.createEl("button", {
-				cls: "mod-cta",
-				text: "Pick a folder from vault",
-			});
+			const pickBtn = actions.createEl("button", { cls: "mod-cta" });
+			setIcon(pickBtn.createSpan(), "folder-open");
+			pickBtn.createSpan({ text: "Choose a folder" });
 			pickBtn.addEventListener("click", () => this.pickExistingFolderToSetup());
 
-			const newBtn = actions.createEl("button", {
-				text: "Create a new folder",
-			});
+			const newBtn = actions.createEl("button");
+			setIcon(newBtn.createSpan(), "folder-plus");
+			newBtn.createSpan({ text: "Create a new folder" });
 			newBtn.addEventListener("click", () => this.openCreateFolderModal());
+			box.createEl("p", {
+				cls: "st-welcome-tip",
+				text: "You can try sample cards in a new folder. Your notes stay put until you swipe.",
+			});
 			return;
 		}
 
+		const iconEl = box.createDiv({ cls: "st-empty-icon" });
 		setIcon(iconEl, "folder-plus");
 		box.createEl("h2", {
 			cls: "st-empty-title",
@@ -1824,26 +1786,24 @@ export class SwipeTriageView extends ItemView {
 		const deck = this.activeDeck;
 		const box = stage.createDiv({ cls: "st-empty-state" });
 
+		const triaged = this.getSessionTotalTriaged();
 		const iconEl = box.createDiv({
-			cls: "st-empty-icon st-empty-icon--done",
+			cls: triaged ? "st-empty-icon st-empty-icon--done" : "st-empty-icon",
 		});
-		setIcon(iconEl, "check-circle-2");
-
+		const folder = deck?.folderPath || "the vault root";
+		setIcon(iconEl, triaged ? "check-circle-2" : "inbox");
 		box.createEl("h2", {
 			cls: "st-empty-title",
-			text: "All caught up",
+			text: triaged ? "All caught up" : "No pending cards",
 		});
 
-		const triaged = this.getSessionTotalTriaged();
-		box.createEl("p", {
-			cls: "st-empty-subtitle",
-			text:
-				triaged > 0
-					? `No pending items left in "${deck?.folderPath || "/"}". You triaged ${triaged} item${
-							triaged === 1 ? "" : "s"
-					  } this session.`
-					: `No pending items found in "${deck?.folderPath || "/"}". Drop notes here or feed cards from an AI agent.`,
-		});
+		let message = `Add a Markdown note directly to ${folder}. New notes appear here automatically.`;
+		if (triaged) {
+			message = `You reviewed ${triaged} ${triaged === 1 ? "card" : "cards"} this session.`;
+		} else if (deck?.mode === "cards") {
+			message = `In ${folder}, add a ${"#".repeat(deck.headingLevel)} heading and a **${deck.verdictField}:** ${deck.pendingValue} line beneath it. Each matching section becomes a card.`;
+		}
+		box.createEl("p", { cls: "st-empty-subtitle", text: message });
 
 		if (triaged > 0 && deck) {
 			const dirs: SwipeDirection[] = ["right", "up", "down", "left"];
@@ -1881,7 +1841,7 @@ export class SwipeTriageView extends ItemView {
 		const actions = box.createDiv({ cls: "st-empty-actions" });
 
 		if (this.undoStack.length > 0) {
-			const undoBtn = actions.createEl("button", { text: "Undo last swipe" });
+			const undoBtn = actions.createEl("button", { cls: "mod-cta", text: "Undo last swipe" });
 			undoBtn.addEventListener("click", () => void this.undoLastAction());
 		}
 
@@ -1906,11 +1866,13 @@ export class SwipeTriageView extends ItemView {
 			editBtn.addEventListener("click", () => this.openEditDeckModal());
 		}
 
-		const promptBtn = actions.createEl("button", { text: "Copy AI prompt" });
-		promptBtn.addEventListener("click", () => this.openAiPromptModal());
+		if (deck?.mode === "cards") {
+			const promptBtn = actions.createEl("button", { text: "Copy AI prompt" });
+			promptBtn.addEventListener("click", () => this.openAiPromptModal());
+		}
 
 		const refreshBtn = actions.createEl("button", {
-			cls: "mod-cta",
+			cls: this.undoStack.length ? "" : "mod-cta",
 			text: "Refresh deck",
 		});
 		refreshBtn.addEventListener("click", () => void this.reloadDeck());
@@ -1932,7 +1894,7 @@ export class SwipeTriageView extends ItemView {
 		let dx = 0;
 		let dy = 0;
 		let mode: "undecided" | "swipe" | "scroll" = "undecided";
-		let startedInBody = false;
+		let scrollTarget: HTMLElement | null = null;
 		let lastDirection: SwipeDirection | null = null;
 		let hadThresholdMet = false;
 
@@ -1987,7 +1949,7 @@ export class SwipeTriageView extends ItemView {
 			dx = 0;
 			dy = 0;
 			mode = "undecided";
-			startedInBody = Boolean(target?.closest(".st-card-body"));
+			scrollTarget = target?.closest<HTMLElement>(".st-card-meta, .st-card-body") ?? null;
 			lastDirection = null;
 			hadThresholdMet = false;
 		};
@@ -2002,9 +1964,9 @@ export class SwipeTriageView extends ItemView {
 				if (Math.hypot(dx, dy) < 10) return;
 
 				const isVertical = Math.abs(dy) > Math.abs(dx) * 1.15;
-				if (isVertical && startedInBody && evt.pointerType === "touch") {
-					const body = cardEl.querySelector<HTMLElement>(".st-card-body");
-					if (body && body.scrollHeight > body.clientHeight + 2) {
+				if (isVertical && scrollTarget && evt.pointerType === "touch") {
+					const body = scrollTarget;
+					if (body.scrollHeight > body.clientHeight + 2) {
 						const atTop = body.scrollTop <= 2;
 						const atBottom =
 							body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
@@ -2032,7 +1994,7 @@ export class SwipeTriageView extends ItemView {
 			}
 
 			if (mode === "scroll") {
-				const body = cardEl.querySelector<HTMLElement>(".st-card-body");
+				const body = scrollTarget;
 				if (body) {
 					body.scrollTop -= evt.clientY - lastY;
 				}
@@ -2099,7 +2061,7 @@ export class SwipeTriageView extends ItemView {
 			if (this.nextSlot) {
 				const scale = 0.96 + 0.04 * progress;
 				const offsetY = 10 - 10 * progress;
-				const opacity = 0.68 + 0.32 * progress;
+				const opacity = 0.86 + 0.14 * progress;
 				this.nextSlot.el.setCssProps({
 					transform: `scale(${scale.toFixed(3)}) translateY(${offsetY.toFixed(
 						1
@@ -2110,7 +2072,7 @@ export class SwipeTriageView extends ItemView {
 			if (this.backSlot) {
 				const scale = 0.92 + 0.04 * progress;
 				const offsetY = 19 - 9 * progress;
-				const opacity = 0.34 + 0.34 * progress;
+				const opacity = 0.64 + 0.22 * progress;
 				this.backSlot.el.setCssProps({
 					transform: `scale(${scale.toFixed(3)}) translateY(${offsetY.toFixed(
 						1
@@ -2165,6 +2127,11 @@ export class SwipeTriageView extends ItemView {
 
 		const onPointerUp = (evt: PointerEvent) => finishPointer(evt, false);
 		const onPointerCancel = (evt: PointerEvent) => finishPointer(evt, true);
+		// A touch is implicitly captured by the child it lands on. When the card takes the capture
+		// over, that child's lostpointercapture bubbles up here; only the card's own loss ends a drag.
+		const onLostCapture = (evt: PointerEvent) => {
+			if (evt.target === cardEl) finishPointer(evt, true);
+		};
 		const onPointerLeave = (evt: PointerEvent) => {
 			if (!cardEl.hasPointerCapture(evt.pointerId)) finishPointer(evt, true);
 		};
@@ -2173,16 +2140,19 @@ export class SwipeTriageView extends ItemView {
 		cardEl.addEventListener("pointermove", onPointerMove);
 		cardEl.addEventListener("pointerup", onPointerUp);
 		cardEl.addEventListener("pointercancel", onPointerCancel);
-		cardEl.addEventListener("lostpointercapture", onPointerCancel);
+		cardEl.addEventListener("lostpointercapture", onLostCapture);
 		cardEl.addEventListener("pointerleave", onPointerLeave);
+		// Obsidian mobile skips its swipe-to-open-sidebar gesture for touches inside this.
+		cardEl.dataset.ignoreSwipe = "true";
 
 		this.pointerCleanup = () => {
 			cardEl.removeEventListener("pointerdown", onPointerDown);
 			cardEl.removeEventListener("pointermove", onPointerMove);
 			cardEl.removeEventListener("pointerup", onPointerUp);
 			cardEl.removeEventListener("pointercancel", onPointerCancel);
-			cardEl.removeEventListener("lostpointercapture", onPointerCancel);
+			cardEl.removeEventListener("lostpointercapture", onLostCapture);
 			cardEl.removeEventListener("pointerleave", onPointerLeave);
+			delete cardEl.dataset.ignoreSwipe;
 			if (pointerId !== null && cardEl.hasPointerCapture(pointerId)) {
 				cardEl.releasePointerCapture(pointerId);
 			}

@@ -6,14 +6,20 @@ Turn any Obsidian folder into a swipe deck for sorting notes on your phone or de
 
 ## Getting Started (Phone & Desktop)
 
-You do not need to write YAML or use an AI tool to set up Swipe Triage.
+1. Enable **Swipe Triage** under *Settings → Community plugins*.
+2. In the file explorer, **long-press** (phone) or **right-click** (desktop) a folder such as `Inbox` and choose **Set up Swipe Triage here**.
+3. Keep **Inbox triage** to sort notes into subfolders. Each row under **Swipe actions** shows exactly where the note will go. Select any row to change its label, color, action or destination.
+4. Tap **Set up & open deck**. The plugin creates `_deck.md` and any missing destinations. Your existing notes stay in place until you swipe or press an action button.
 
-1. Install and enable **Swipe Triage** from *Settings → Community plugins → Browse*.
-2. In your file explorer, **long-press (phone) or right-click (desktop)** the folder you want to sort (such as `Inbox` or `Clippings`) and choose **Set up Swipe Triage here**.
-3. Check the four swipe defaults shown in the preview—or expand **Customize swipe actions** to rename any swipe, pick its color, choose what it does, and tap **Browse** to pick a destination folder or note.
-4. Tap **Set up & open deck**. Swipe Triage creates `_deck.md` and any missing destination folders automatically, then opens your deck so you can swipe your first card.
+**Want to practice first?** Open Swipe Triage from the layers icon or run **Swipe Triage: Set up a swipe folder** from the command palette. Type a new folder name, leave **Add sample cards** on and tap **Set up & open deck**. Swipe a sample card, then tap **Undo**. Use **Skip** to review the next card without changing the current one.
 
-You can also start from the **Swipe Triage** ribbon action (on desktop, the layers icon in the left ribbon; on mobile, the bottom-right menu when you are not editing a note), from *Settings → Swipe Triage → Set up folder...*, or from the Command Palette (**Swipe Triage: Set up a swipe folder**). On a fresh install, opening Swipe Triage lets you tap **Pick a folder from vault** (including your vault root `/`) or **Create a new folder** with starter sample cards.
+### Setting up a folder by hand
+
+- **Source folder** — Use **Browse** to pick an existing folder, type a path such as `Reading/Inbox` to create one, or use `/` for the vault root. The count includes Markdown notes directly in the folder. Subfolders, reviewed notes and excluded files stay out of the queue.
+- **Template** — Choose **Inbox triage** for general notes, **Reading queue** for articles or **AI digest feed** for multiple cards per note. You can try different templates and return to your custom actions while the setup dialog stays open.
+- **Destination** — For an `Inbox` deck, typing `./Keep` moves notes into `Inbox/Keep`. Typing `Keep` sends them to the vault-level `Keep` folder. Check the preview before saving. To leave notes in their original folder, choose **Mark status only**.
+
+You can also start from **Settings → Swipe Triage → Set up folder...** or **Choose a folder** on the welcome screen. No AI tool or YAML editing is required.
 
 ### Syncing across desktop and phone
 
@@ -23,7 +29,7 @@ Every deck's setup lives in `_deck.md` inside its folder. When your vault syncs 
 
 You never have to edit `_deck.md` by hand unless you want to (and saving edits in the UI only updates Swipe Triage's own properties, leaving any notes or other properties in `_deck.md` untouched):
 
-- Inside the Swipe Triage view, tap **⋯ → Edit this deck...**
+- In the deck toolbar, tap the **sliders** icon or **⋯ → Edit this deck...**. Select any swipe row to edit it.
 - In **Settings → Swipe Triage**, tap **Edit** next to any deck.
 - Long-press (phone) or right-click (desktop) a deck folder in the file explorer and choose **Edit Swipe Triage deck**.
 
@@ -60,7 +66,7 @@ All three starter templates (**Inbox triage**, **Reading queue**, and **AI diges
 | **Down** (e.g. Someday / Later) | Swipe down or tap button | `↓` or `S` |
 | **Skip** (send to back of queue) | Tap Skip | `Space` |
 | **Undo** (reverts moves, status & saved links*) | Tap Undo | `Cmd/Ctrl + Z` or `Z` |
-| **Open source note** | Tap note icon | `O` |
+| **Open source note** | Tap **Open note** | `O` |
 | **Open external link** | Tap footer link | `V` |
 | **Toggle "How to try it" steps** | Tap drawer | `E` |
 | **Refresh deck** | `⋯` → Refresh deck | `R` |
@@ -109,7 +115,18 @@ Structured fields (`_score X_`, `**What it is:**`, `**Why it matters:**`, `> quo
 
 ### Manual `_deck.md` reference (optional)
 
-You can configure everything in the visual editor, or edit `_deck.md` directly in YAML:
+For a basic inbox, create a note named `_deck.md` inside the folder you want to sort. Paste this at the very top in Source mode.
+
+```yaml
+---
+swipe-triage: true
+preset: inbox
+---
+```
+
+With **Auto-discover _deck.md folders** enabled, open or refresh Swipe Triage and select the folder name. The default destinations are `Keep`, `Dismissed`, `Archive` and `Someday` inside that folder. You can also use `preset: reading-queue` or `preset: ai-digest`.
+
+For full control over a digest deck, use the following example in place of the short one.
 
 ```yaml
 ---

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { App, WorkspaceLeaf } from "obsidian";
 import SwipeTriagePlugin from "../src/main";
+import { DeckSetupModal, describeAction } from "../src/modals";
 import { parseDigestFile } from "../src/parser";
 import { createDeckFromPreset } from "../src/presets";
 import type { SwipeUndoEntry } from "../src/types";
@@ -291,4 +292,69 @@ test("editing a registered deck preserves its stable ID, registration, Undo stac
 	await view.reloadDeck();
 	assert.equal(committedTrash, false);
 	assert.equal(view["undoStack"].length, 1);
+});
+
+function createSetup(initialFolderPath?: string) {
+	const fake = new FakeApp();
+	fake.seedFile("Reading-Queue/book.md", "Book review");
+	const service = new SwipeTriageVaultService(fake as unknown as App);
+	return new DeckSetupModal(fake as unknown as App, service, {
+		initialFolderPath,
+		openModal: () => {},
+	});
+}
+
+test("trying templates preserves unsaved swipe actions, filters and explicit folder choices", () => {
+	const setup = createSetup();
+	setup["applyFolderPathChange"]("Triage-Inbox", true);
+	setup["directions"].right.label = "File";
+	setup["directions"].right.targetFolder = "./Library";
+	setup["filePattern"] = "^Clip";
+	setup["applyPreset"]("inbox");
+	assert.equal(setup["directions"].right.label, "File");
+
+	setup["applyPreset"]("ai-digest");
+	assert.equal(setup["mode"], "cards");
+	assert.equal(setup["filePattern"], "");
+	assert.equal(setup["folderInput"], "Triage-Inbox");
+	setup["applyFolderPathChange"]("Other");
+	setup["applyPreset"]("inbox");
+	const { deck } = setup["buildDeckConfig"]();
+	assert.equal(deck?.mode, "notes");
+	assert.equal(deck?.filePattern, "^Clip");
+	assert.equal(deck?.directions.right.label, "File");
+	assert.equal(deck?.directions.right.targetFolder, "Other/Library");
+	assert.equal(deck?.directions.right.targetFolderSpec, "./Library");
+});
+
+test("sample cards follow an untouched template folder until the user chooses otherwise", () => {
+	const setup = createSetup();
+	setup["samplesToggle"] = { setValue: (value) => setup["onSamplesChanged"](value) };
+	assert.equal(setup["includeSamples"], true);
+	setup["applyPreset"]("reading-queue");
+	assert.equal(setup["folderInput"], "Reading-Queue");
+	assert.equal(setup["includeSamples"], false);
+	setup["applyPreset"]("inbox");
+	assert.equal(setup["includeSamples"], true);
+	setup["onSamplesChanged"](false);
+	setup["applyPreset"]("reading-queue");
+	setup["applyPreset"]("inbox");
+	assert.equal(setup["includeSamples"], false);
+});
+
+test("manual setup previews resolved paths and identifies the editor needing correction", () => {
+	const setup = createSetup("Work/Inbox");
+	const right = setup["directions"].right;
+	assert.equal(describeAction(setup["buildDirection"]("right").config!), "Move to Work/Inbox/Keep");
+	right.targetFolder = "Projects/Keep";
+	assert.equal(describeAction(setup["buildDirection"]("right").config!), "Move to Projects/Keep");
+	right.targetFolder = "../Outside";
+	assert.equal(setup["buildDeckConfig"]().direction, "right");
+	right.action = "append-note";
+	right.targetNote = "./Favourites";
+	assert.equal(describeAction(setup["buildDirection"]("right").config!), "Save to Work/Inbox/Favourites.md");
+	setup["applyFolderPathChange"]("/");
+	assert.equal(describeAction(setup["buildDirection"]("right").config!), "Save to Favourites.md");
+	setup["excludePattern"] = "[";
+	assert.equal(setup["buildDeckConfig"]().advanced, true);
 });

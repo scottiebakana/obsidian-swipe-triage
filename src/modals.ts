@@ -33,39 +33,21 @@ import {
 } from "./types";
 import type { SwipeTriageVaultService } from "./vaultService";
 
-export function describeShortAction(cfg: DirectionConfig): string {
-	if (cfg.action === "move" && cfg.targetFolder) {
-		if (cfg.targetFolder === "/") return "→ /";
-		const leaf = cfg.targetFolder.split("/").pop() || cfg.targetFolder;
-		return `→ ${leaf}/`;
+export function describeAction(cfg: DirectionConfig): string {
+	switch (cfg.action) {
+		case "move":
+			if (!cfg.targetFolder) return "Choose a folder";
+			return `Move to ${cfg.targetFolder === "/" ? "vault root" : cfg.targetFolder}`;
+		case "append-note": {
+			const path = cfg.targetNote;
+			if (!path) return "Choose a note";
+			return `Save to ${/\.md$/i.test(path) ? path : path + ".md"}`;
+		}
+		case "trash":
+			return "Trash on close or deck switch";
+		case "verdict":
+			return `Mark as ${cfg.verdict}`;
 	}
-	if (cfg.action === "append-note" && cfg.targetNote) {
-		const leaf = cfg.targetNote.split("/").pop() || cfg.targetNote;
-		return `+ ${leaf}`;
-	}
-	if (cfg.action === "trash") {
-		return "Trash";
-	}
-	return cfg.verdict || "verdict";
-}
-
-function describeDraftShortAction(draft: DirectionDraft): string {
-	if (draft.action === "move" && draft.targetFolder.trim()) {
-		const raw = draft.targetFolder.trim();
-		if (raw === "/") return "→ /";
-		const cleaned = raw.replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
-		const leaf = cleaned.split("/").pop() || cleaned;
-		return `→ ${leaf}/`;
-	}
-	if (draft.action === "append-note" && draft.targetNote.trim()) {
-		const cleaned = draft.targetNote.trim().replace(/^\.\//, "");
-		const leaf = cleaned.split("/").pop() || cleaned;
-		return `+ ${leaf}`;
-	}
-	if (draft.action === "trash") {
-		return "Trash";
-	}
-	return draft.verdict.trim() || "status";
 }
 
 interface FolderChoice {
@@ -275,11 +257,11 @@ interface DirectionDraft {
 	targetHeading: string;
 }
 
-const DIRECTION_ORDER: { dir: SwipeDirection; arrow: string; title: string }[] = [
-	{ dir: "right", arrow: "→", title: "Swipe right" },
-	{ dir: "left", arrow: "←", title: "Swipe left" },
-	{ dir: "up", arrow: "↑", title: "Swipe up" },
-	{ dir: "down", arrow: "↓", title: "Swipe down" },
+const DIRECTION_ORDER: { dir: SwipeDirection; title: string }[] = [
+	{ dir: "right", title: "Swipe right" },
+	{ dir: "left", title: "Swipe left" },
+	{ dir: "up", title: "Swipe up" },
+	{ dir: "down", title: "Swipe down" },
 ];
 
 const COLOR_OPTIONS: { id: DirectionColor; label: string }[] = [
@@ -294,7 +276,7 @@ const COLOR_OPTIONS: { id: DirectionColor; label: string }[] = [
 const ACTION_OPTIONS_NOTES: { id: DirectionActionType; label: string }[] = [
 	{ id: "move", label: "Move to folder" },
 	{ id: "append-note", label: "Save link to note" },
-	{ id: "verdict", label: "Mark status only (keep in folder)" },
+	{ id: "verdict", label: "Mark status only" },
 	{ id: "trash", label: "Move to trash" },
 ];
 
@@ -395,10 +377,14 @@ export class DeckSetupModal extends Modal {
 	private nameInputEl: HTMLInputElement | null = null;
 	private folderStatusEl: HTMLElement | null = null;
 	private existingNoticeEl: HTMLElement | null = null;
-	private summaryPreviewEl: HTMLElement | null = null;
-	private swipeDetailsEl: HTMLDetailsElement | null = null;
+	private presetDrafts = new Map<PresetId, ReturnType<DeckSetupModal["snapshotPreset"]>>();
+	private folderChosen = false;
+	private modeHintEl: HTMLElement | null = null;
+	private directionRows = new Map<SwipeDirection, HTMLDetailsElement>();
 	private directionsListEl: HTMLElement | null = null;
 	private advancedEl: HTMLElement | null = null;
+	private includePatternEl?: HTMLInputElement;
+	private excludePatternEl?: HTMLInputElement;
 	private samplesToggle: { setValue: (v: boolean) => void } | null = null;
 	private saveBtnEl: HTMLButtonElement | null = null;
 	private errorEl: HTMLElement | null = null;
@@ -480,54 +466,25 @@ export class DeckSetupModal extends Modal {
 
 		const body = contentEl.createDiv({ cls: "st-setup-modal-body" });
 
-		body.createEl("p", {
-			cls: "st-modal-desc",
-			text: this.isEditing
-				? "Customize what each swipe does, what it is called, and where items go. Only Swipe Triage settings in _deck.md are updated."
-				: "Pick a folder from your vault (or type a new one) and tap Set up & open deck. You can use the defaults or customize each swipe below.",
-		});
-
+		body.addEventListener("input", () => this.clearError());
 		this.renderFolderSection(body);
-
 		if (!this.isEditing) {
+			new Setting(body)
+				.setClass("st-samples")
+				.setName("Add sample cards")
+				.addToggle((toggle) => {
+					this.samplesToggle = toggle;
+					toggle.setValue(this.includeSamples).onChange((value) => this.onSamplesChanged(value));
+				});
 			this.renderPresetPicker(body);
 		}
 
-		// Compact live preview of all 4 swipe directions
-		this.summaryPreviewEl = body.createDiv({ cls: "st-preset-preview" });
-		this.renderSummaryPreview();
-
-		// Expandable swipe actions editor (collapsed on create for fastest phone setup, open on edit)
-		const swipeDetails = body.createEl("details", {
-			cls: "st-swipe-editor-details",
-		});
-		this.swipeDetailsEl = swipeDetails;
-		if (this.isEditing) {
-			swipeDetails.open = true;
-		}
-		const swipeSummary = swipeDetails.createEl("summary", {
-			cls: "st-advanced-summary",
-		});
-		const swipeChev = swipeSummary.createSpan({ cls: "st-how-chevron" });
-		setIcon(swipeChev, "chevron-right");
-		swipeSummary.createSpan({
-			text: this.isEditing ? "Swipe actions" : "Customize swipe actions",
-		});
-		this.directionsListEl = swipeDetails.createDiv({ cls: "st-dir-editor-list" });
+		const heading = body.createDiv({ cls: "st-setup-heading", text: "Swipe actions" });
+		heading.createSpan({ text: "Select a row to edit" });
+		this.directionsListEl = body.createDiv({ cls: "st-dir-editor-list" });
 		this.renderDirectionEditors();
-
-		if (!this.isEditing) {
-			new Setting(body)
-				.setName("Add sample cards")
-				.setDesc("Include a couple of example cards to try swiping right away. Turned off automatically when your folder already has notes.")
-				.addToggle((toggle) => {
-					this.samplesToggle = toggle;
-					toggle.setValue(this.includeSamples).onChange((value) => {
-						this.includeSamples = value;
-						this.samplesManuallyToggled = true;
-					});
-				});
-		}
+		this.modeHintEl = body.createDiv({ cls: "st-mode-hint" });
+		this.renderSummaryPreview();
 
 		// Collapsible advanced options
 		const advDetails = body.createEl("details", { cls: "st-advanced-details" });
@@ -546,6 +503,9 @@ export class DeckSetupModal extends Modal {
 		});
 
 		const actions = footer.createDiv({ cls: "st-modal-actions" });
+		const savedIn = actions.createSpan({ cls: "st-save-location" });
+		setIcon(savedIn.createSpan(), "file-text");
+		savedIn.createSpan({ text: "Settings live in _deck.md" });
 		const cancelBtn = actions.createEl("button", {
 			text: "Cancel",
 			attr: { type: "button" },
@@ -570,41 +530,39 @@ export class DeckSetupModal extends Modal {
 	}
 
 	private renderSummaryPreview(): void {
-		if (!this.summaryPreviewEl) return;
-		this.summaryPreviewEl.empty();
-		for (const { dir, arrow } of DIRECTION_ORDER) {
+		if (this.modeHintEl) {
+			const hashes = "#".repeat(this.headingLevel);
+			this.modeHintEl.setText(this.mode === "notes"
+				? "One card per note. Setup creates any missing folders and notes."
+				: `Each ${hashes} heading needs a **${this.verdictField || "Verdict"}:** ${this.pendingValue || "pending"} line to appear as a card.`);
+		}
+		for (const [dir, row] of this.directionRows) {
 			const draft = this.directions[dir];
-			const chip = this.summaryPreviewEl.createDiv({
-				cls: `st-preset-chip st-color--${draft.color}`,
-			});
-			chip.createSpan({ cls: "st-preset-chip-arrow", text: arrow });
-			chip.createSpan({
-				cls: "st-preset-chip-label",
-				text: draft.label.trim() || dir,
-			});
-			chip.createSpan({
-				cls: "st-preset-chip-meta",
-				text: describeDraftShortAction(draft),
-			});
+			const label = draft.label.trim();
+			row.querySelector(".st-dir-name")?.setText(label || "Name required");
+			const detail = row.querySelector(".st-dir-result");
+			if (!detail) continue;
+			const { config: cfg } = this.buildDirection(dir);
+			detail.toggleClass("is-invalid", !cfg);
+			detail.setText(cfg ? describeAction(cfg) : label ? "Check destination" : "Enter a swipe name");
 		}
 	}
 
 	private renderFolderSection(container: HTMLElement): void {
+		const fields = container.createDiv({ cls: "st-setup-fields" });
 		if (this.folderLocked) {
-			new Setting(container)
-				.setName("Folder")
-				.setDesc("Configuration is stored in _deck.md inside this folder.")
-				.addText((text) => {
-					text.setValue(this.folderInput || "/").setDisabled(true);
-				});
+			const locked = fields.createDiv({ cls: "st-locked-folder" });
+			locked.createDiv({ cls: "st-setup-heading", text: "Deck folder" });
+			const path = locked.createDiv({ cls: "st-locked-path" });
+			setIcon(path.createSpan(), "folder");
+			path.createSpan({ text: this.folderInput || "/" });
 		} else {
-			const folderSetting = new Setting(container)
-				.setName("Folder to swipe")
-				.setDesc("Pick an existing folder, type a new path, or use / for vault root.");
+			const folderSetting = new Setting(fields).setName("Folder to swipe");
 			folderSetting.settingEl.addClass("st-folder-picker-setting");
 
 			folderSetting.addText((text) => {
 				this.folderInputEl = text.inputEl;
+				text.inputEl.setAttribute("aria-label", "Folder to swipe");
 				text
 					.setPlaceholder("Inbox, Triage-Inbox, or /")
 					.setValue(this.folderInput)
@@ -619,7 +577,7 @@ export class DeckSetupModal extends Modal {
 					.setTooltip("Pick a folder from your vault")
 					.onClick(() => {
 						this.options.openModal(new FolderSuggestModal(this.app, this.vaultService, {
-							placeholder: "Pick a folder to swipe...",
+							placeholder: "Choose a folder",
 							includeRoot: true,
 							showNoteCounts: true,
 							returnFocusTo: btn.buttonEl,
@@ -633,17 +591,17 @@ export class DeckSetupModal extends Modal {
 					});
 			});
 
-			this.folderStatusEl = container.createDiv({ cls: "st-folder-status" });
+			this.folderStatusEl = container.createDiv({ cls: "st-folder-status", attr: { role: "status" } });
 			this.existingNoticeEl = container.createDiv({
 				cls: "st-existing-deck-banner st-hidden",
 			});
 		}
 
-		new Setting(container)
+		new Setting(fields)
 			.setName("Deck name")
-			.setDesc("Shown in the deck switcher.")
 			.addText((text) => {
 				this.nameInputEl = text.inputEl;
+				text.inputEl.setAttribute("aria-label", "Deck name");
 				text
 					.setPlaceholder("Inbox triage")
 					.setValue(this.deckName)
@@ -656,8 +614,11 @@ export class DeckSetupModal extends Modal {
 
 	private renderPresetPicker(container: HTMLElement): void {
 		const wrap = container.createDiv({ cls: "st-template-section" });
-		wrap.createDiv({ cls: "st-template-label", text: "Starter template" });
-		const row = wrap.createDiv({ cls: "st-template-pills" });
+		wrap.createDiv({ cls: "st-setup-heading", text: "Starter template" });
+		const row = wrap.createDiv({
+			cls: "st-template-pills",
+			attr: { role: "group", "aria-label": "Starter template" },
+		});
 
 		const buttons = new Map<PresetId, HTMLButtonElement>();
 		const syncActive = () => {
@@ -673,16 +634,13 @@ export class DeckSetupModal extends Modal {
 				cls: "st-template-pill",
 				attr: { type: "button" },
 			});
-			btn.createSpan({ cls: "st-template-pill-title", text: meta.name });
-			btn.createSpan({
-				cls: "st-template-pill-sub",
-				text:
-					meta.id === "inbox"
-						? "Sort notes into folders"
-						: meta.id === "reading-queue"
-							? "Star, read, later, drop"
-							: "Multi-card ## digests",
-			});
+			const icon = {
+				inbox: "inbox",
+				"reading-queue": "book-open",
+				"ai-digest": "list-tree",
+			}[meta.id];
+			setIcon(btn.createSpan(), icon);
+			btn.createSpan({ text: meta.name });
 			btn.addEventListener("click", () => {
 				this.applyPreset(meta.id);
 				syncActive();
@@ -692,14 +650,25 @@ export class DeckSetupModal extends Modal {
 		syncActive();
 	}
 
+	private snapshotPreset() {
+		return {
+			mode: this.mode, defaultSort: this.defaultSort, headingLevel: this.headingLevel,
+			verdictField: this.verdictField, pendingValue: this.pendingValue,
+			reviewedStatus: this.reviewedStatus, filePattern: this.filePattern,
+			excludePattern: this.excludePattern, directions: this.directions,
+		};
+	}
+
 	private applyPreset(nextPreset: PresetId): void {
+		if (this.preset === nextPreset) return;
+		this.presetDrafts.set(this.preset, this.snapshotPreset());
 		const prevMeta = PRESET_LIST.find((p) => p.id === this.preset);
 		const nextMeta = PRESET_LIST.find((p) => p.id === nextPreset);
 		this.preset = nextPreset;
 
 		if (
 			nextMeta &&
-			this.options.initialFolderPath === undefined &&
+			!this.folderChosen && this.options.initialFolderPath === undefined &&
 			(!prevMeta || this.folderInput === prevMeta.defaultFolder)
 		) {
 			this.folderInput = nextMeta.defaultFolder;
@@ -714,30 +683,31 @@ export class DeckSetupModal extends Modal {
 			if (this.nameInputEl) this.nameInputEl.value = this.deckName;
 		}
 
-		const sample = createDeckFromPreset(
-			nextPreset,
-			deckFolderPathFromInput(
-				this.folderInput || nextMeta?.defaultFolder || PRESET_LIST[0].defaultFolder
-			)
-		);
-		this.mode = sample.mode;
-		this.defaultSort = sample.defaultSort;
-		this.headingLevel = sample.headingLevel;
-		this.verdictField = sample.verdictField;
-		this.pendingValue = sample.pendingValue;
-		this.reviewedStatus = sample.reviewedStatus;
-		this.filePattern = sample.filePattern;
-		this.excludePattern = sample.excludePattern;
-		this.directions = createDirectionDraftsFromDeck(sample, false);
+		const saved = this.presetDrafts.get(nextPreset);
+		if (saved) {
+			Object.assign(this, saved);
+		} else {
+			const sample = createDeckFromPreset(nextPreset, deckFolderPathFromInput(this.folderInput));
+			this.mode = sample.mode;
+			this.defaultSort = sample.defaultSort;
+			this.headingLevel = sample.headingLevel;
+			this.verdictField = sample.verdictField;
+			this.pendingValue = sample.pendingValue;
+			this.reviewedStatus = sample.reviewedStatus;
+			this.filePattern = sample.filePattern;
+			this.excludePattern = sample.excludePattern;
+			this.directions = createDirectionDraftsFromDeck(sample, false);
+		}
 		this.overwriteExisting = false;
-
-		this.renderSummaryPreview();
+		this.updateSampleDefault();
 		this.renderDirectionEditors();
+		this.renderSummaryPreview();
 		this.renderAdvancedOptions();
 		this.updateFolderStatusAndExistingState();
 	}
 
 	private applyFolderPathChange(rawValue: string, fromPicker = false): void {
+		this.folderChosen = true;
 		const prevFolder = deckFolderPathFromInput(this.folderInput);
 		const prevWasRoot = this.folderInput === "/";
 		const normalized = normalizeFolderInput(rawValue);
@@ -763,16 +733,22 @@ export class DeckSetupModal extends Modal {
 			}
 		}
 
-		if (!this.isEditing && !this.samplesManuallyToggled) {
-			const summary = normalized
-				? this.vaultService.getFolderSummary(normalized)
-				: null;
-			const shouldInclude = !(summary && summary.noteCount > 0);
-			this.includeSamples = shouldInclude;
-			this.samplesToggle?.setValue(shouldInclude);
-		}
-
+		this.updateSampleDefault();
+		this.renderSummaryPreview();
 		this.updateFolderStatusAndExistingState();
+	}
+
+	private onSamplesChanged(value: boolean): void {
+		// Obsidian also calls onChange for programmatic setValue updates.
+		if (value === this.includeSamples) return;
+		this.includeSamples = value;
+		this.samplesManuallyToggled = true;
+	}
+
+	private updateSampleDefault(): void {
+		if (this.isEditing || this.samplesManuallyToggled) return;
+		this.includeSamples = !this.folderInput || !this.vaultService.getFolderSummary(this.folderInput)?.noteCount;
+		this.samplesToggle?.setValue(this.includeSamples);
 	}
 
 	private updateFolderStatusAndExistingState(): void {
@@ -796,8 +772,8 @@ export class DeckSetupModal extends Modal {
 				if (summary) {
 					const noteLabel =
 						summary.noteCount === 1
-							? "1 note ready to swipe"
-							: `${summary.noteCount} notes ready to swipe`;
+							? "1 Markdown note"
+							: `${summary.noteCount} Markdown notes`;
 					this.folderStatusEl.createSpan({
 						cls:
 							summary.noteCount > 0
@@ -805,13 +781,13 @@ export class DeckSetupModal extends Modal {
 								: "st-folder-pill",
 						text:
 							summary.noteCount > 0
-								? `Existing folder · ${noteLabel}`
-								: "Existing folder · empty",
+								? `${noteLabel} in this folder · Subfolders excluded`
+								: "No Markdown notes directly in this folder",
 					});
 				} else {
 					this.folderStatusEl.createSpan({
 						cls: "st-folder-pill",
-						text: "New folder · will be created automatically",
+						text: "This folder will be created when you save.",
 					});
 				}
 			}
@@ -911,26 +887,35 @@ export class DeckSetupModal extends Modal {
 	private renderDirectionEditors(): void {
 		if (!this.directionsListEl) return;
 		this.directionsListEl.empty();
+		this.directionRows.clear();
 
 		const actionOptions =
 			this.mode === "cards" ? ACTION_OPTIONS_CARDS : ACTION_OPTIONS_NOTES;
 
-		for (const { dir, arrow, title } of DIRECTION_ORDER) {
+		for (const { dir, title } of DIRECTION_ORDER) {
 			const draft = this.directions[dir];
-
-			const card = this.directionsListEl.createDiv({
+			const card = this.directionsListEl.createEl("details", {
 				cls: `st-dir-card st-color--${draft.color}`,
+				attr: { name: "st-direction" },
 			});
+			this.directionRows.set(dir, card);
+			card.addEventListener("toggle", () => {
+				if (card.open && card.isConnected) card.scrollIntoView({ block: "nearest" });
+			});
+			const summary = card.createEl("summary", { cls: "st-dir-summary" });
+			setIcon(summary.createSpan({ cls: "st-dir-arrow" }), `arrow-${dir}`);
+			summary.createSpan({ cls: "st-sr-only", text: title });
+			summary.createSpan({ cls: "st-dir-name" });
+			summary.createSpan({ cls: "st-dir-result" });
+			setIcon(summary.createSpan({ cls: "st-how-chevron" }), "chevron-right");
 
-			// Header: direction badge + label input + color swatches
-			const header = card.createDiv({ cls: "st-dir-card-header" });
-			const dirBadge = header.createSpan({ cls: "st-dir-badge" });
-			dirBadge.createSpan({ cls: "st-dir-badge-arrow", text: arrow });
-			dirBadge.createSpan({ cls: "st-dir-badge-title", text: title });
-
+			const editor = card.createDiv({ cls: "st-dir-editor" });
+			const header = editor.createDiv({ cls: "st-dir-card-header" });
+			const name = header.createEl("label", { cls: "st-dir-field" });
+			name.createSpan({ cls: "st-dir-field-label", text: `${title} name` });
 			let verdictInputEl: HTMLInputElement | null = null;
 
-			const labelInput = header.createEl("input", {
+			const labelInput = name.createEl("input", {
 				cls: "st-dir-label-input",
 				type: "text",
 				value: draft.label,
@@ -954,7 +939,9 @@ export class DeckSetupModal extends Modal {
 				this.renderSummaryPreview();
 			});
 
-			const swatches = header.createDiv({
+			const colors = header.createDiv({ cls: "st-dir-field" });
+			colors.createSpan({ cls: "st-dir-field-label", text: "Color" });
+			const swatches = colors.createDiv({
 				cls: "st-color-swatches",
 				attr: { role: "group", "aria-label": `${title} color` },
 			});
@@ -986,7 +973,7 @@ export class DeckSetupModal extends Modal {
 			}
 
 			// Controls row: Action selector + contextual destination field
-			const controls = card.createDiv({ cls: "st-dir-card-controls" });
+			const controls = editor.createDiv({ cls: "st-dir-card-controls" });
 			const actionWrap = controls.createDiv({ cls: "st-dir-field" });
 			actionWrap.createEl("label", {
 				cls: "st-dir-field-label",
@@ -1006,7 +993,11 @@ export class DeckSetupModal extends Modal {
 
 			const destContainer = controls.createDiv({ cls: "st-dir-dest-wrap" });
 
+			const hint = editor.createDiv({ cls: "st-dir-hint" });
 			const renderDestination = () => {
+				hint.setText(draft.action === "move" || draft.action === "append-note"
+					? "Start with ./ for a path inside this deck. Other paths start at the vault root."
+					: draft.action === "verdict" ? "The note stays in place and leaves the queue." : "");
 				destContainer.empty();
 				verdictInputEl = null;
 
@@ -1192,7 +1183,7 @@ export class DeckSetupModal extends Modal {
 			.setDesc("Choose whether each note is one card, or each note contains multiple ## sections.")
 			.addDropdown((dd) => {
 				dd.addOption("notes", "One note per card");
-				dd.addOption("cards", "Multiple ## cards per note (digests)");
+				dd.addOption("cards", "Multiple cards per note");
 				dd.setValue(this.mode).onChange((value) => {
 					const nextMode = value as DeckMode;
 					if (nextMode === this.mode) return;
@@ -1219,9 +1210,10 @@ export class DeckSetupModal extends Modal {
 							this.verdictField = "verdict";
 						}
 					}
-					this.renderSummaryPreview();
 					this.renderDirectionEditors();
+					this.renderSummaryPreview();
 					this.renderAdvancedOptions();
+					this.advancedEl?.querySelector("select")?.focus();
 				});
 			});
 
@@ -1245,6 +1237,7 @@ export class DeckSetupModal extends Modal {
 					dd.addOption("3", "### Heading 3");
 					dd.setValue(String(this.headingLevel)).onChange((value) => {
 						this.headingLevel = value === "3" ? 3 : 2;
+						this.renderSummaryPreview();
 					});
 				});
 		}
@@ -1262,6 +1255,7 @@ export class DeckSetupModal extends Modal {
 					.setValue(this.verdictField)
 					.onChange((value) => {
 						this.verdictField = value.trim();
+						this.renderSummaryPreview();
 					});
 			});
 
@@ -1274,6 +1268,7 @@ export class DeckSetupModal extends Modal {
 					.setValue(this.pendingValue)
 					.onChange((value) => {
 						this.pendingValue = value.trim();
+						this.renderSummaryPreview();
 					});
 			});
 
@@ -1281,6 +1276,7 @@ export class DeckSetupModal extends Modal {
 			.setName("Exclude filename regex")
 			.setDesc("Optional regex for filenames to skip (for example, ^README\\.md$).")
 			.addText((text) => {
+				this.excludePatternEl = text.inputEl;
 				text
 					.setPlaceholder("(?:^_index\\.md$|^README\\.md$)")
 					.setValue(this.excludePattern)
@@ -1293,6 +1289,7 @@ export class DeckSetupModal extends Modal {
 			.setName("Include filename regex")
 			.setDesc("Optional regex to include only matching filenames.")
 			.addText((text) => {
+				this.includePatternEl = text.inputEl;
 				text
 					.setPlaceholder("Leave blank for all Markdown files")
 					.setValue(this.filePattern)
@@ -1314,10 +1311,82 @@ export class DeckSetupModal extends Modal {
 		this.errorEl.addClass("st-hidden");
 	}
 
+	private buildDirection(dir: SwipeDirection): { config: DirectionConfig } | { config?: never; error: string } {
+		const title = `Swipe ${dir}`;
+		const rawFolder = deckFolderPathFromInput(this.folderInput);
+		const cleanedFolder = rawFolder ? normalizePath(rawFolder) : "";
+		const pendingVal = (this.pendingValue.trim() || "pending").toLowerCase();
+		const draft = this.directions[dir];
+		const label = draft.label.trim();
+		if (!label) {
+			return {
+				error: `Give "${title}" a short name first.`,
+			};
+		}
+
+		const action: DirectionActionType =
+			this.mode === "cards" && (draft.action === "move" || draft.action === "trash")
+				? "verdict"
+				: draft.action;
+
+		const rawVerdict = draft.verdict.trim();
+		let verdict =
+			action === "move" && draft.verdictCustom && rawVerdict === ""
+				? ""
+				: rawVerdict || slugifyVerdict(label, dir);
+		if (verdict && verdict.toLowerCase() === pendingVal) {
+			verdict = `${verdict}-done`;
+		}
+
+		let targetFolder: string | undefined;
+		let targetFolderSpec: string | undefined;
+		let targetNote: string | undefined;
+		let targetNoteSpec: string | undefined;
+		let targetHeading: string | undefined;
+
+		if (action === "move") {
+			const rawSpec = draft.targetFolder.trim() || `./${label}`;
+			const resolved = resolveDeckTargetPath(cleanedFolder, rawSpec);
+			if (!resolved) {
+				return {
+					error: `"${label}" (${title}) needs a valid destination folder inside your vault.`,
+				};
+			}
+			targetFolder = normalizePath(resolved);
+			targetFolderSpec = rawSpec === "/" ? "/" : rawSpec.replace(/\/+$/, "");
+		} else if (action === "append-note") {
+			const rawSpec = draft.targetNote.trim() || "./saved.md";
+			const resolved = resolveDeckTargetPath(cleanedFolder, rawSpec);
+			if (!resolved || resolved === "/") {
+				return {
+					error: `"${label}" (${title}) needs a valid target note inside your vault.`,
+				};
+			}
+			targetNote = normalizePath(resolved);
+			targetNoteSpec = rawSpec;
+			targetHeading = normalizeSinkHeading(draft.targetHeading);
+		}
+
+		return {
+			config: {
+				label,
+				verdict,
+				color: draft.color,
+				action,
+				...(targetFolder ? { targetFolder } : {}),
+				...(targetFolderSpec ? { targetFolderSpec } : {}),
+				...(targetNote ? { targetNote } : {}),
+				...(targetNoteSpec ? { targetNoteSpec } : {}),
+				...(targetHeading ? { targetHeading } : {}),
+			},
+		};
+	}
+
 	private buildDeckConfig(): {
 		deck?: DeckConfig;
 		error?: string;
-		expandSwipeEditor?: boolean;
+		direction?: SwipeDirection;
+		advanced?: boolean;
 	} {
 		if (!this.folderInput) {
 			return {
@@ -1329,75 +1398,11 @@ export class DeckSetupModal extends Modal {
 		}
 		const rawFolder = deckFolderPathFromInput(this.folderInput);
 		const cleanedFolder = rawFolder ? normalizePath(rawFolder) : "";
-		const pendingVal = (this.pendingValue.trim() || "pending").toLowerCase();
-
 		const directions = {} as Record<SwipeDirection, DirectionConfig>;
-		for (const { dir, title } of DIRECTION_ORDER) {
-			const draft = this.directions[dir];
-			const label = draft.label.trim();
-			if (!label) {
-				return {
-					error: `Give "${title}" a short name first.`,
-					expandSwipeEditor: true,
-				};
-			}
-
-			const action: DirectionActionType =
-				this.mode === "cards" && (draft.action === "move" || draft.action === "trash")
-					? "verdict"
-					: draft.action;
-
-			const rawVerdict = draft.verdict.trim();
-			let verdict =
-				action === "move" && draft.verdictCustom && rawVerdict === ""
-					? ""
-					: rawVerdict || slugifyVerdict(label, dir);
-			if (verdict && verdict.toLowerCase() === pendingVal) {
-				verdict = `${verdict}-done`;
-			}
-
-			let targetFolder: string | undefined;
-			let targetFolderSpec: string | undefined;
-			let targetNote: string | undefined;
-			let targetNoteSpec: string | undefined;
-			let targetHeading: string | undefined;
-
-			if (action === "move") {
-				const rawSpec = draft.targetFolder.trim() || `./${label}`;
-				const resolved = resolveDeckTargetPath(cleanedFolder, rawSpec);
-				if (!resolved) {
-					return {
-						error: `"${label}" (${title}) needs a valid destination folder inside your vault.`,
-						expandSwipeEditor: true,
-					};
-				}
-				targetFolder = normalizePath(resolved);
-				targetFolderSpec = rawSpec === "/" ? "/" : rawSpec.replace(/\/+$/, "");
-			} else if (action === "append-note") {
-				const rawSpec = draft.targetNote.trim() || "./saved.md";
-				const resolved = resolveDeckTargetPath(cleanedFolder, rawSpec);
-				if (!resolved || resolved === "/") {
-					return {
-						error: `"${label}" (${title}) needs a valid target note inside your vault.`,
-						expandSwipeEditor: true,
-					};
-				}
-				targetNote = normalizePath(resolved);
-				targetNoteSpec = rawSpec;
-				targetHeading = normalizeSinkHeading(draft.targetHeading);
-			}
-
-			directions[dir] = {
-				label,
-				verdict,
-				color: draft.color,
-				action,
-				...(targetFolder ? { targetFolder } : {}),
-				...(targetFolderSpec ? { targetFolderSpec } : {}),
-				...(targetNote ? { targetNote } : {}),
-				...(targetNoteSpec ? { targetNoteSpec } : {}),
-				...(targetHeading ? { targetHeading } : {}),
-			};
+		for (const { dir } of DIRECTION_ORDER) {
+			const result = this.buildDirection(dir);
+			if (!result.config) return { error: result.error, direction: dir };
+			directions[dir] = result.config;
 		}
 
 		const deck: DeckConfig = {
@@ -1419,7 +1424,7 @@ export class DeckSetupModal extends Modal {
 
 		const patternErrors = validateDeckPatterns(deck);
 		if (patternErrors.length > 0) {
-			return { error: patternErrors[0] };
+			return { error: patternErrors[0], advanced: true };
 		}
 
 		return { deck };
@@ -1429,10 +1434,22 @@ export class DeckSetupModal extends Modal {
 		if (this.isSaving) return;
 		this.clearError();
 
-		const { deck, error, expandSwipeEditor } = this.buildDeckConfig();
+		const { deck, error, direction, advanced } = this.buildDeckConfig();
 		if (error || !deck) {
-			if (expandSwipeEditor && this.swipeDetailsEl) {
-				this.swipeDetailsEl.open = true;
+			if (direction) {
+				const row = this.directionRows.get(direction);
+				if (row) {
+					row.open = true;
+					row.querySelector<HTMLInputElement>(this.directions[direction].label.trim()
+						? ".st-dir-dest-wrap input" : ".st-dir-label-input")?.focus();
+				}
+			} else if (advanced) {
+				const details = this.advancedEl?.closest("details");
+				if (details) details.open = true;
+				const field = error?.startsWith("Invalid file_pattern") ? this.includePatternEl : this.excludePatternEl;
+				field?.focus();
+			} else {
+				this.folderInputEl?.focus();
 			}
 			this.showError(error || "Please check your deck settings.");
 			return;
@@ -1475,9 +1492,6 @@ export class DeckSetupModal extends Modal {
 			console.error("Swipe Triage: failed to save deck", err);
 			const detail =
 				err instanceof Error && err.message ? err.message : "Could not save deck.";
-			if (this.swipeDetailsEl && /Swipe "|target note|destination folder|_deck\.md/i.test(detail)) {
-				this.swipeDetailsEl.open = true;
-			}
 			this.showError(detail);
 			btn.disabled = false;
 			btn.setText(
@@ -1609,7 +1623,7 @@ export class KeyboardShortcutsModal extends Modal {
 			for (const { dir, keys } of dirs) {
 				const cfg = this.deck.directions[dir];
 				addRow(
-					`${cfg.label} (${describeShortAction(cfg)})`,
+					`${cfg.label} (${describeAction(cfg)})`,
 					keys,
 					cfg.color
 				);
